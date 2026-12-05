@@ -401,7 +401,9 @@ async function handleNative(msg: NativeRequest): Promise<void> {
     } satisfies NativeResponse);
     return;
   }
-  const targetTabId = await resolveTargetTabId();
+  const targetTabId = msg.t === "execute" && msg.tabId !== undefined
+    ? msg.tabId
+    : await resolveTargetTabId();
   if (targetTabId === null) {
     port?.postMessage({
       t: "error",

@@ -120,6 +120,7 @@ describe("MCP protocol", () => {
     expect(names).toContain("browser_extract");
     expect(names).toContain("browser_click");
     expect(names).toContain("browser_type");
+    expect(names).toContain("browser_upload_files");
     expect(names).toContain("browser_goto");
     expect(names).toContain("browser_wait_for");
     expect(names).toContain("browser_eval");
@@ -255,6 +256,29 @@ describe("MCP protocol", () => {
     });
     const text = (resp.result as { content: { text: string }[] }).content[0].text;
     expect(text).toContain("ok");
+  });
+
+  test("browser_upload_files 接受多个本机文件", async () => {
+    const root = join(import.meta.dir, "..");
+    const resp = await mcp("tools/call", {
+      name: "browser_upload_files",
+      arguments: { ref: 3, paths: [join(root, "README.md"), join(root, "LICENSE")] },
+    });
+    const content = (resp.result as { content: { text: string }[] }).content;
+    expect(content[0].text).toBe("已向文件输入框设置 2 个文件");
+  });
+
+  test("browser_upload_files 拒绝相对路径", async () => {
+    const resp = await mcp("tools/call", {
+      name: "browser_upload_files",
+      arguments: { ref: 3, paths: ["README.md"] },
+    });
+    expect(JSON.stringify(resp)).toContain("绝对路径");
+  });
+
+  test("MCP 拒绝跨站 Origin", async () => {
+    const res = await fetch(BASE, { method: "POST", headers: { Origin: "https://example.com" } });
+    expect(res.status).toBe(403);
   });
 
   test("browser_drag 拖拽", async () => {

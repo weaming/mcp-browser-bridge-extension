@@ -81,6 +81,7 @@ url = "http://127.0.0.1:1234/mcp"
 | `browser_dblclick` | `ref` | 双击 |
 | `browser_type` | `ref`, `text`, `clear?` | 输入(兼容 React 受控输入) |
 | `browser_form_fill` | `fields[]` | 批量填写多个字段 |
+| `browser_upload_files` | `ref`, `paths[]` | 一次为文件输入框选择本机文件（绝对路径，最多 100 个、合计 64 MiB） |
 | `browser_press` / `browser_key` | `key`, `modifiers?` | 按键(支持 ctrl/shift/alt/meta) |
 | `browser_select` | `ref`, `value` | 下拉框 |
 | `browser_scroll` | `dir`, `amount?`, `ref?` | 滚动 |

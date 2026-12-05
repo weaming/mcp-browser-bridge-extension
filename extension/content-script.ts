@@ -1,7 +1,7 @@
 // content script:抓页面快照(可交互元素 + ref 编号)与执行操作指令。
 // 快照时重建 refMap;执行按 ref 查 Map,页面重渲染导致 ref 失效返回 stale-ref。
 
-import type { Action } from "../shared/actions";
+import { MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES, UPLOAD_CHUNK_BYTES, type Action, type UploadAction, type UploadFile } from "../shared/actions";
 import type { ContentRequest, ContentResponse, Snapshot, SnapshotNode } from "../shared/messages";
 import { buildExtract } from "./extract";
 
@@ -271,7 +271,87 @@ function uiCondMet(selector?: string, text?: string): boolean {
   return false;
 }
 
+interface PendingUpload {
+  id: string;
+  input: HTMLInputElement;
+  files: (UploadFile & { parts: Uint8Array<ArrayBuffer>[]; received: number })[];
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+let pendingUpload: PendingUpload | undefined;
+
+function clearUpload(): void {
+  clearTimeout(pendingUpload?.timer);
+  pendingUpload = undefined;
+}
+
+function validateFileInput(el: Element | undefined, count: number): asserts el is HTMLInputElement {
+  if (!(el instanceof HTMLInputElement) || el.type !== "file" || !el.isConnected) {
+    throw new Error("文件输入框已失效，请重新获取快照");
+  }
+  if (el.matches(":disabled")) throw new Error("文件输入框已禁用");
+  if (count > 1 && !el.multiple) throw new Error("该输入框只接受一个文件");
+}
+
+function handleUpload(action: UploadAction): void {
+  if (action.step === "start") {
+    if (pendingUpload) throw new Error("此页面已有文件传输正在进行");
+    const { files } = action;
+    if (files.length < 1 || files.length > MAX_UPLOAD_FILES ||
+        files.reduce((total, file) => total + file.size, 0) > MAX_UPLOAD_BYTES) {
+      throw new Error("文件数量或总大小超限");
+    }
+    const input = refMap.get(action.ref);
+    validateFileInput(input, files.length);
+    pendingUpload = {
+      id: action.id, input,
+      files: files.map((file) => ({ ...file, parts: [], received: 0 })),
+      timer: setTimeout(clearUpload, 30_000),
+    };
+    return;
+  }
+
+  const upload = pendingUpload;
+  if (action.step === "cancel") {
+    if (upload?.id === action.id) clearUpload();
+    return;
+  }
+  if (!upload || upload.id !== action.id) throw new Error("文件传输已失效，请重新获取快照");
+
+  if (action.step === "chunk") {
+    const file = upload.files[action.index];
+    if (action.data.length > Math.ceil(UPLOAD_CHUNK_BYTES / 3) * 4) throw new Error("文件分块过大");
+    const bytes = Uint8Array.from(atob(action.data), (char) => char.charCodeAt(0));
+    if (!file || file.received + bytes.length > file.size) throw new Error("文件分块与元数据不匹配");
+    file.parts.push(bytes);
+    file.received += bytes.length;
+    clearTimeout(upload.timer);
+    upload.timer = setTimeout(clearUpload, 30_000);
+    return;
+  }
+
+  clearUpload();
+  validateFileInput(upload.input, upload.files.length);
+  const selection = new DataTransfer();
+  for (const file of upload.files) {
+    if (file.received !== file.size) throw new Error(`文件传输不完整: ${file.name}`);
+    selection.items.add(new File(file.parts, file.name, { type: file.type, lastModified: file.lastModified }));
+  }
+  upload.input.files = selection.files;
+  upload.input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  upload.input.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
 async function execute(action: Action): Promise<ContentResponse> {
+  if (action.action === "upload") {
+    try {
+      handleUpload(action);
+      return { kind: "execute-result", seq: 0, ok: true };
+    } catch (err) {
+      if (pendingUpload?.id === action.id) clearUpload();
+      return { kind: "execute-result", seq: 0, ok: false, code: "rejected", detail: String(err) };
+    }
+  }
   if (action.action === "wait_for") {
     if (action.ms !== undefined) {
       await sleep(action.ms);
@@ -391,6 +471,7 @@ let retired = false;
 function retire(): void {
   if (retired) return;
   retired = true;
+  clearUpload();
   try {
     chrome.runtime.onMessage.removeListener(handleMessage);
   } catch {

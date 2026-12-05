@@ -129,7 +129,7 @@ export interface TabInfo {
 export type NativeRequest =
   | { t: "snapshot"; seq: number }
   | { t: "extract"; seq: number; format?: ExtractFormat }
-  | { t: "execute"; seq: number; action: Action }
+  | { t: "execute"; seq: number; action: Action; tabId?: number }
   | { t: "list-tabs"; seq: number }
   | { t: "set-target"; seq: number; tabId: number }
   | { t: "get-target"; seq: number }

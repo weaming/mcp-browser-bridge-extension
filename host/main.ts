@@ -7,13 +7,16 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { constants, open, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { encodeFrame, FrameReader } from "./native-protocol";
 import { actionFromArgs, PRESS_KEYS, SCROLL_DIRS, BUTTONS, MODIFIERS } from "../shared/actions";
+import { MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES, UPLOAD_CHUNK_BYTES, type UploadAction } from "../shared/actions";
 import type { EvalWorld, ExtractFormat, NativeRequest, NativeResponse, NetworkReadView, Snapshot } from "../shared/messages";
 
 const START_PORT = Number(process.env.BROWSER_BRIDGE_PORT ?? 1234);
@@ -357,6 +360,67 @@ async function executeAction(kind: Parameters<typeof actionFromArgs>[0], args: R
   return "失败: 扩展无响应";
 }
 
+async function uploadFiles(ref: number, paths: string[]): Promise<string> {
+  const target = await sendToExtension({ t: "get-target", seq: ++seq });
+  if (target.t !== "target-info" || !target.target) throw new Error("没有可控制的标签页");
+  const tabId = target.target.tabId;
+  const files = [];
+  let totalBytes = 0;
+  for (const path of paths) {
+    if (!isAbsolute(path)) throw new Error(`文件路径必须是绝对路径: ${path}`);
+    const info = await stat(path);
+    if (!info.isFile()) throw new Error(`路径不是普通文件: ${path}`);
+    totalBytes += info.size;
+    if (totalBytes > MAX_UPLOAD_BYTES) throw new Error("文件总大小超过 64 MiB");
+    files.push({
+      path, name: basename(path), type: Bun.file(path).type,
+      size: info.size, lastModified: info.mtimeMs,
+    });
+  }
+
+  const id = randomUUID();
+  async function sendUpload(action: UploadAction): Promise<void> {
+    const result = await sendToExtension({ t: "execute", seq: ++seq, action, tabId });
+    if (result.t !== "execute-result" || !result.ok) {
+      throw new Error(result.t === "execute-result" ? result.detail ?? result.code : "扩展未确认文件操作");
+    }
+  }
+
+  try {
+    await sendUpload({ action: "upload", id, step: "start", ref, files: files.map(({ path, ...file }) => file) });
+    const buffer = Buffer.alloc(UPLOAD_CHUNK_BYTES);
+    for (const [index, file] of files.entries()) {
+      const handle = await open(file.path, constants.O_RDONLY | constants.O_NONBLOCK);
+      try {
+        const info = await handle.stat();
+        if (!info.isFile() || info.size !== file.size || info.mtimeMs !== file.lastModified) {
+          throw new Error(`文件已变化: ${file.name}`);
+        }
+        let offset = 0;
+        while (offset < file.size) {
+          const length = Math.min(buffer.length, file.size - offset);
+          const { bytesRead } = await handle.read(buffer, 0, length, offset);
+          if (bytesRead === 0) throw new Error(`文件读取时被截断: ${file.name}`);
+          await sendUpload({ action: "upload", id, step: "chunk", index, data: buffer.toString("base64", 0, bytesRead) });
+          offset += bytesRead;
+        }
+        if ((await handle.stat()).mtimeMs !== file.lastModified) throw new Error(`文件已变化: ${file.name}`);
+      } finally {
+        await handle.close();
+      }
+    }
+    await sendUpload({ action: "upload", id, step: "apply" });
+  } catch (err) {
+    try {
+      await sendUpload({ action: "upload", id, step: "cancel" });
+    } catch (cancelError) {
+      console.error(`upload cleanup: ${String(cancelError)}`);
+    }
+    throw err;
+  }
+  return `已向文件输入框设置 ${files.length} 个文件`;
+}
+
 // ---------- MCP 工具定义(注册到 TOOLS 表) ----------
 
 tool("browser_snapshot", "获取当前受控页面的可交互元素快照(带 ref 编号与坐标),AI 据此决定后续操作", {}, async () => {
@@ -397,6 +461,13 @@ tool(
   "向 ref 输入框输入文本(clear=true 先清空)",
   { ref: z.number().int().positive(), text: z.string(), clear: z.boolean().optional() },
   async (args) => executeAction("type", args),
+);
+
+tool(
+  "browser_upload_files",
+  "将本机绝对路径列表一次性设置到快照 ref 对应的文件输入框，替换原选择并触发 input/change；单次最多 100 个文件、合计 64 MiB。网站上传结果需在页面确认",
+  { ref: z.number().int().positive(), paths: z.array(z.string().min(1)).min(1).max(MAX_UPLOAD_FILES) },
+  async (args) => uploadFiles(args.ref as number, args.paths as string[]),
 );
 
 tool("browser_press", "按键盘键(作用于当前聚焦元素)", { key: z.enum(PRESS_KEYS) }, async (args) =>
@@ -836,7 +907,15 @@ const mcpNodeHandler = toNodeHandler(createMcpHandler(() => createMcpServer()));
 // 实际端口写入 ~/.browser-bridge/port 供 MCP 客户端发现。
 
 const http = createServer(async (req: IncomingMessage, res: ServerResponse) => {
-  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+  const allowedHosts = [`127.0.0.1:${port}`, `localhost:${port}`];
+  const origin = req.headers.origin;
+  if (!allowedHosts.includes(req.headers.host ?? "") ||
+      (origin !== undefined && !allowedHosts.some((host) => origin === `http://${host}`))) {
+    res.statusCode = 403;
+    res.end("invalid host or origin");
+    return;
+  }
+  const url = new URL(req.url ?? "/", "http://localhost");
   if (url.pathname !== "/mcp") {
     res.statusCode = 404;
     res.end("not found");

@@ -18,7 +18,26 @@ export type ScrollDir = (typeof SCROLL_DIRS)[number];
 export const BUTTONS = ["left", "right", "middle"] as const;
 export type ClickButton = (typeof BUTTONS)[number];
 
+export const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
+export const MAX_UPLOAD_FILES = 100;
+// 给 Base64 和 JSON 头部预留空间，满足 host → Chrome 单帧 1 MiB 的限制。
+export const UPLOAD_CHUNK_BYTES = 512 * 1024;
+
+export interface UploadFile {
+  name: string;
+  type: string;
+  size: number;
+  lastModified: number;
+}
+
+export type UploadAction = { action: "upload"; id: string } & (
+  | { step: "start"; ref: number; files: UploadFile[] }
+  | { step: "chunk"; index: number; data: string }
+  | { step: "apply" | "cancel" }
+);
+
 export type Action =
+  | UploadAction
   | { action: "click"; ref: number; button?: ClickButton }
   | { action: "type"; ref: number; text: string; clear?: boolean }
   | { action: "press"; key: PressKey; modifiers?: Modifier[] }
