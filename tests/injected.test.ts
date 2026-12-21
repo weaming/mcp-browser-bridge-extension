@@ -3,7 +3,17 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import vm from "node:vm";
-import { callWebMcpTool, clearNetwork, evalInPage, installNetworkHook, readNetwork, readWebMcpTools } from "../extension/injected";
+import {
+  callWebMcpTool,
+  clearConsole,
+  clearNetwork,
+  evalInPage,
+  installConsoleHook,
+  installNetworkHook,
+  readConsole,
+  readNetwork,
+  readWebMcpTools,
+} from "../extension/injected";
 
 const origFetch = globalThis.fetch;
 const HOOK_CFG = { maxEntries: 50, maxBody: 500 };
@@ -32,6 +42,9 @@ beforeAll(() => {
           },
         });
         return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+      }
+      if (url.pathname === "/fail") {
+        return Response.json({ error: "boom" }, { status: 500 });
       }
       return Response.json({ ok: true, path: url.pathname });
     },
@@ -91,15 +104,68 @@ describe("网络钩子", () => {
   test("凭据类 header 默认打码,redact=false 保留原值", async () => {
     clearNetwork();
     const token = "Bearer supersecrettoken123456";
-    await (await fetch("http://127.0.0.1:8899/api", { headers: { authorization: token } })).json();
+    await (await fetch(new URL("/api", server.url), { headers: { authorization: token } })).json();
 
-    const redacted = readNetwork({ limit: 5, includeBody: false, redact: true, maxBodyChars: 100 });
+    const redacted = readNetwork({ limit: 5, includeBody: false, includeHeaders: true, redact: true, maxBodyChars: 100 });
     const masked = redacted.entries.find((x) => x.url.includes("/api"));
     expect(masked?.requestHeaders?.authorization).toContain("redacted");
     expect(masked?.requestHeaders?.authorization).not.toContain("supersecrettoken");
 
-    const raw = readNetwork({ filter: "/api", limit: 5, includeBody: false, redact: false, maxBodyChars: 100 });
+    const raw = readNetwork({ filter: "/api", limit: 5, includeBody: false, includeHeaders: true, redact: false, maxBodyChars: 100 });
     expect(raw.entries.at(-1)?.requestHeaders?.authorization).toBe(token);
+  });
+
+  test("force=true 重建时 XHR 不重复套娃且不写旧 state", () => {
+    let openCalls = 0;
+    let sendCalls = 0;
+    class MockXHR {
+      readyState = 4;
+      status = 200;
+      responseType = "";
+      responseText = "{\"ok\":true}";
+      listeners: Record<string, (() => void)[]> = {};
+      addEventListener(type: string, fn: () => void) {
+        (this.listeners[type] ||= []).push(fn);
+      }
+      getAllResponseHeaders() {
+        return "content-type: application/json\r\n";
+      }
+      open(_m: string, _u: string) {
+        openCalls++;
+      }
+      setRequestHeader(_k: string, _v: string) {}
+      send(_b?: unknown) {
+        sendCalls++;
+        for (const fn of this.listeners.loadend ?? []) fn();
+      }
+    }
+    const g = globalThis as Record<string, unknown>;
+    const prevXhr = g.XMLHttpRequest;
+    const prevOrigXhr = g.__browserBridgeOrigXhr;
+    g.XMLHttpRequest = MockXHR;
+    delete g.__browserBridgeOrigXhr;
+    try {
+      installNetworkHook(HOOK_CFG, true);
+      const oldState = g.__browserBridgeNet as { entries: unknown[] };
+      installNetworkHook(HOOK_CFG, true);
+      const newState = g.__browserBridgeNet as { entries: unknown[] };
+      expect(newState).not.toBe(oldState);
+
+      const x = new MockXHR();
+      x.open("GET", "https://example.test/xhr");
+      x.send();
+
+      expect(openCalls).toBe(1);
+      expect(sendCalls).toBe(1);
+      expect(oldState.entries.length).toBe(0);
+      expect(newState.entries.length).toBe(1);
+    } finally {
+      if (prevXhr === undefined) delete g.XMLHttpRequest;
+      else g.XMLHttpRequest = prevXhr;
+      if (prevOrigXhr === undefined) delete g.__browserBridgeOrigXhr;
+      else g.__browserBridgeOrigXhr = prevOrigXhr;
+      installNetworkHook(HOOK_CFG, true);
+    }
   });
 
   test("include_body=false 时不返回 body", async () => {
@@ -136,6 +202,26 @@ describe("网络钩子", () => {
     expect(snap.entries.every((e) => e.url.includes("/sse"))).toBe(true);
   });
 
+  test("method / failedOnly / entryId / includeHeaders=false 精准过滤", async () => {
+    clearNetwork();
+    await (await fetch(new URL("/api", server.url), { method: "POST", body: "x" })).json();
+    await (await fetch(new URL("/fail", server.url), { method: "GET" })).json();
+    await Bun.sleep(20);
+
+    const failed = readNetwork({ failedOnly: true, limit: 10, includeBody: false, includeHeaders: false, redact: true, maxBodyChars: 100 });
+    expect(failed.entries.length).toBe(1);
+    expect(failed.entries[0]?.status).toBe(500);
+    expect(failed.entries[0]?.requestHeaders).toBeUndefined();
+
+    const postOnly = readNetwork({ method: "post", limit: 10, includeBody: false, redact: true, maxBodyChars: 100 });
+    expect(postOnly.entries.length).toBe(1);
+    expect(postOnly.entries[0]?.method).toBe("POST");
+
+    const byId = readNetwork({ entryId: failed.entries[0]!.id, limit: 10, includeBody: true, includeHeaders: true, redact: true, maxBodyChars: 500 });
+    expect(byId.entries.length).toBe(1);
+    expect(byId.entries[0]?.responseBody).toContain("boom");
+  });
+
   test("clear 清空缓冲区", async () => {
     expect(clearNetwork().cleared).toBeGreaterThan(0);
     const snap = readNetwork({ limit: 5, includeBody: false, redact: true, maxBodyChars: 100 });
@@ -155,8 +241,9 @@ describe("注入函数自包含", () => {
   // 把函数源码放进一个只有全局对象的隔离上下文里调用,能真正拦住
   // "引用了模块作用域变量" 这类 bug(运行时症状:注入结果变成 null)。
   function isolatedCall<T>(fn: (...args: never[]) => unknown, code: string, seed: Record<string, unknown>): T {
+    const stubConsole = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
     const sandbox: Record<string, unknown> = {
-      console,
+      console: stubConsole,
       TextEncoder,
       TextDecoder,
       setTimeout,
@@ -227,6 +314,29 @@ describe("注入函数自包含", () => {
     const raw = await isolatedCall<Promise<string>>(evalInPage, "__fn('1+1', true, 1000)", {});
     expect(JSON.parse(raw).value).toBe(2);
   });
+
+  test("installConsoleHook / readConsole / clearConsole 自包含可用", () => {
+    const inst = isolatedCall<{ installed: boolean }>(installConsoleHook, "__fn({ maxEntries: 10, maxMsgChars: 200 })", {});
+    expect(inst.installed).toBe(true);
+    const store = {
+      version: 1,
+      installedAt: 1,
+      dropped: 0,
+      nextId: 3,
+      config: { maxEntries: 10, maxMsgChars: 200 },
+      entries: [
+        { id: 1, level: "log", ts: 1, text: "hello" },
+        { id: 2, level: "error", ts: 2, text: "bad" },
+      ],
+    };
+    const out = isolatedCall<{ entries: { level: string; text: string }[] }>(readConsole, "__fn({ level: 'errors' })", {
+      __browserBridgeConsole: store,
+    });
+    expect(out.entries.length).toBe(1);
+    expect(out.entries[0]?.text).toBe("bad");
+    const cleared = isolatedCall<{ cleared: number }>(clearConsole, "__fn()", { __browserBridgeConsole: store });
+    expect(cleared.cleared).toBe(2);
+  });
 });
 
 describe("页面内求值", () => {
@@ -267,6 +377,78 @@ describe("页面内求值", () => {
     ) as { value: Record<string, unknown> };
     expect(r.value.self).toBe("[Circular]");
     expect(String(r.value.fn)).toContain("[Function");
+  });
+
+  test("支持 return 语句与顶层 await 自动包裹,以及 maxChars 截断", async () => {
+    const r1 = JSON.parse(await evalInPage("const x = 6; return x * 7;", true, 1000)) as EvalPayload;
+    expect(r1.ok).toBe(true);
+    expect(r1.value).toBe(42);
+
+    const r2 = JSON.parse(await evalInPage("const v = await Promise.resolve('hi'); return v + '!';", true, 1000)) as EvalPayload;
+    expect(r2.ok).toBe(true);
+    expect(r2.value).toBe("hi!");
+
+    const r3 = JSON.parse(await evalInPage("'a'.repeat(500)", true, 1000, 200)) as EvalPayload;
+    expect(r3.ok).toBe(true);
+    expect(String(r3.value)).toContain("(+300 chars)");
+  });
+
+  test("运行期 SyntaxError(如 JSON.parse)不触发二次执行副作用", async () => {
+    const g = globalThis as Record<string, unknown>;
+    g.__evalSideEffectCount = 0;
+    try {
+      const r = JSON.parse(
+        await evalInPage("globalThis.__evalSideEffectCount++; JSON.parse('{')", true, 1000),
+      ) as EvalPayload;
+      expect(r.ok).toBe(false);
+      expect(g.__evalSideEffectCount).toBe(1);
+    } finally {
+      delete g.__evalSideEffectCount;
+    }
+  });
+});
+
+describe("控制台钩子", () => {
+  const origConsole = {
+    log: console.log,
+    info: console.info,
+    warn: console.warn,
+    error: console.error,
+    debug: console.debug,
+  };
+  afterAll(() => {
+    const g = globalThis as Record<string, unknown>;
+    const state = g.__browserBridgeConsole as { cleanup?: () => void } | undefined;
+    state?.cleanup?.();
+    clearConsole();
+    console.log = origConsole.log;
+    console.info = origConsole.info;
+    console.warn = origConsole.warn;
+    console.error = origConsole.error;
+    console.debug = origConsole.debug;
+    delete g.__browserBridgeConsole;
+    delete g.__browserBridgeOrigConsole;
+  });
+
+  test("捕获 console.log/error 并支持 level=errors 与 filter,force=true 不重复套娃", () => {
+    const inst = installConsoleHook({ maxEntries: 20, maxMsgChars: 500 }, true);
+    expect(inst.installed).toBe(true);
+    expect(inst.reused).toBe(false);
+    expect(installConsoleHook({ maxEntries: 20, maxMsgChars: 500 }).reused).toBe(true);
+
+    console.log("dev-info", { ok: true });
+    console.error(new Error("dev-boom"));
+
+    const errs = readConsole({ level: "errors", limit: 10 });
+    expect(errs.entries.some((e) => e.level === "error" && e.text.includes("dev-boom"))).toBe(true);
+    expect(errs.entries.every((e) => e.level !== "log")).toBe(true);
+
+    const filtered = readConsole({ filter: "dev-info", limit: 10 });
+    expect(filtered.entries.length).toBe(1);
+    expect(filtered.entries[0]?.text).toContain('"ok":true');
+
+    expect(clearConsole().cleared).toBeGreaterThanOrEqual(2);
+    expect(readConsole().total).toBe(0);
   });
 });
 

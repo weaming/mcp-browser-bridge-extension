@@ -65,6 +65,7 @@ if (BUILD_ALL) {
   console.log(`release zips: dist/release/browser-bridge-${VERSION}-*.zip`);
 } else {
   mkdirSync("extension-dist/bin", { recursive: true });
+  mkdirSync("dist", { recursive: true });
   await $`bun build ./host/main.ts --compile --outfile extension-dist/bin/browser-bridge-host`;
   await $`chmod +x extension-dist/bin/browser-bridge-host`;
   await $`cp extension-dist/bin/browser-bridge-host dist/browser-bridge-host`;

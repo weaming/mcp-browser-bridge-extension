@@ -1,10 +1,12 @@
 // background service worker:连接 native host(桥),
 // 把 host 的帧请求转发到受控标签页的 content script,响应原路返回。
-// 受控标签页由 popup 设置(set-target)。
+// 受控标签页由 popup 或 AI(browser_use_tab)设置。
 
 import type {
+  ConsoleReadView,
   ContentRequest,
   ContentResponse,
+  InspectResult,
   NetworkReadView,
   NativeRequest,
   NativeResponse,
@@ -12,7 +14,22 @@ import type {
   PopupResponse,
   WebMcpProbeView,
 } from "../shared/messages";
-import { callWebMcpTool, clearNetwork, evalInPage, installNetworkHook, readNetwork, readWebMcpTools } from "./injected";
+import {
+  callWebMcpTool,
+  clearConsole,
+  clearNetwork,
+  evalInPage,
+  installConsoleHook,
+  installNetworkHook,
+  readConsole,
+  readNetwork,
+  readWebMcpTools,
+} from "./injected";
+
+// 允许控制 http(s) 与本地 file:// 调试页(本地静态 HTML / Storybook / 构建产物)
+function isControllableUrl(url?: string): boolean {
+  return /^(?:https?|file):\/\//.test(url ?? "");
+}
 
 const HOST_NAME = "com.browserbridge";
 
@@ -51,12 +68,70 @@ function updateBadge(): void {
   }
 }
 
-// 解析当前生效的控制目标:固定目标或(跟随模式)当前激活标签页
-async function resolveTargetTabId(): Promise<number | null> {
+// 解析当前生效的控制目标:固定目标或(跟随模式)最近聚焦窗口的激活标签页。
+// allowNonHttp=true 允许返回 chrome://newtab 等页面(供 browser_goto 跳转使用)。
+async function resolveTargetTabId(allowNonHttp = false): Promise<number | null> {
   if (controlledTabId !== null) return controlledTabId;
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (tab?.id !== undefined && /^https?:\/\//.test(tab.url ?? "")) return tab.id;
-  return null;
+  const isOk = (t?: chrome.tabs.Tab) =>
+    t?.id !== undefined && (allowNonHttp || isControllableUrl(t.url));
+
+  // 优先 lastFocusedWindow(用户切到终端/IDE 与 AI 对话时 currentWindow 可能为空)
+  const [lastFocused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (isOk(lastFocused)) return lastFocused.id!;
+
+  const [cur] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (isOk(cur)) return cur.id!;
+
+  const activeTabs = await chrome.tabs.query({ active: true });
+  const fallback = activeTabs.find(isOk);
+  return fallback?.id ?? null;
+}
+
+// 先注册监听再发起导航(避免 reload/goBack 时误判旧页面的 complete 状态而提前放行)
+function prepareTabLoadWait(tabId: number, timeoutMs = 12_000): { promise: Promise<void>; cancel: () => void } {
+  let done = false;
+  let cleanup = () => {};
+  const promise = new Promise<void>((resolve) => {
+    const finish = () => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve();
+    };
+    const onUpdated = (id: number, info: chrome.tabs.OnUpdatedInfo) => {
+      if (id === tabId && info.status === "complete") finish();
+    };
+    const onRemoved = (id: number) => {
+      if (id === tabId) finish();
+    };
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+    const timer = setTimeout(finish, timeoutMs);
+    cleanup = () => {
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      clearTimeout(timer);
+    };
+  });
+  return { promise, cancel: cleanup };
+}
+
+// 新建标签页(创建后才拿到 tabId)专用:额外检查是否已加载完成
+function waitForNewTabLoad(tabId: number, timeoutMs = 12_000): Promise<void> {
+  const { promise, cancel } = prepareTabLoadWait(tabId, timeoutMs);
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      cancel();
+      resolve();
+    };
+    void promise.then(done);
+    void chrome.tabs.get(tabId).then((t) => {
+      if (t.status === "complete" && t.url && !t.pendingUrl) done();
+    }).catch(done);
+  });
 }
 
 // 每个标签页只动态注入一次 content script(避免多实例竞争);
@@ -64,8 +139,7 @@ async function resolveTargetTabId(): Promise<number | null> {
 const injectedTabs = new Set<number>();
 
 // 页面里的 content script 是否还活着:扩展重载后旧实例的扩展上下文已失效,
-// 既收不到也回不了消息。只有确认它已死才重新注入 —— 避免新旧实例并存,
-// 也避免"新实例让位给回不了响应的旧实例"导致页面无人应答。
+// 既收不到也回不了消息。只有确认它已死才重新注入。
 async function isContentScriptAlive(tabId: number): Promise<boolean> {
   try {
     const resp = (await chrome.tabs.sendMessage(tabId, {
@@ -78,16 +152,27 @@ async function isContentScriptAlive(tabId: number): Promise<boolean> {
   }
 }
 
-async function ensureInjected(tabId: number): Promise<void> {
-  if (injectedTabs.has(tabId)) return;
+async function ensureInjected(tabId: number): Promise<{ ok: true } | { ok: false; message: string }> {
+  if (injectedTabs.has(tabId)) return { ok: true };
   if (await isContentScriptAlive(tabId)) {
     injectedTabs.add(tabId);
-    return;
+    return { ok: true };
   }
-  await chrome.scripting
-    .executeScript({ target: { tabId }, files: ["content-script.js"] })
-    .catch(() => {});
-  injectedTabs.add(tabId);
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ["content-script.js"] });
+    injectedTabs.add(tabId);
+    return { ok: true };
+  } catch (err) {
+    // 注入失败时不标记为已注入,区分 file:// 权限与普通注入失败给出可操作提示
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (tab?.url?.startsWith("file://")) {
+      return {
+        ok: false,
+        message: "无法注入到 file:// 页面:请在 chrome://extensions 打开本扩展详情并开启「允许访问文件网址」",
+      };
+    }
+    return { ok: false, message: `无法注入脚本到目标页面(${String(err)})` };
+  }
 }
 
 chrome.tabs.onUpdated.addListener((tabId, info) => {
@@ -106,8 +191,8 @@ async function setControlledTab(tabId: number): Promise<string | null> {
     return null;
   }
   const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab || !/^https?:\/\//.test(tab.url ?? "")) {
-    return "标签页不存在或不是 http(s) 页面";
+  if (!tab || !isControllableUrl(tab.url)) {
+    return "标签页不存在或不是 http(s)/file 页面";
   }
   controlledTabId = tabId;
   updateBadge();
@@ -116,7 +201,8 @@ async function setControlledTab(tabId: number): Promise<string | null> {
   if (tab.windowId !== undefined) {
     await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
   }
-  await ensureInjected(tabId);
+  const inj = await ensureInjected(tabId);
+  if (!inj.ok) return inj.message;
   return null;
 }
 
@@ -176,7 +262,7 @@ async function handleNative(msg: NativeRequest): Promise<void> {
   if (msg.t === "list-tabs") {
     const tabs = await chrome.tabs.query({});
     const infos = tabs
-      .filter((t) => t.id !== undefined && /^https?:\/\//.test(t.url ?? ""))
+      .filter((t) => t.id !== undefined && isControllableUrl(t.url))
       .map((t) => ({
         id: t.id!,
         title: t.title ?? "",
@@ -206,6 +292,8 @@ async function handleNative(msg: NativeRequest): Promise<void> {
   }
   if (msg.t === "set-target") {
     const err = await setControlledTab(msg.tabId);
+    // 成功时清掉历史错误(如受控标签页已关闭的提示),避免 popup 一直显示旧提示
+    lastError = err;
     port?.postMessage({
       t: "set-target-result",
       seq: msg.seq,
@@ -216,17 +304,26 @@ async function handleNative(msg: NativeRequest): Promise<void> {
   }
   if (msg.t === "new-tab") {
     const tab = await chrome.tabs.create({ url: msg.url || undefined, active: true }).catch(() => null);
-    if (!tab) {
+    if (!tab || tab.id === undefined) {
       port?.postMessage({ t: "new-tab-result", seq: msg.seq, ok: false, message: "创建标签页失败" } satisfies NativeResponse);
       return;
     }
+    if (msg.use === true) {
+      controlledTabId = tab.id;
+      lastError = null;
+      updateBadge();
+    }
+    if (msg.url && msg.wait !== false) {
+      await waitForNewTabLoad(tab.id, 12_000);
+    }
+    const latest = await chrome.tabs.get(tab.id).catch(() => tab);
     port?.postMessage({
       t: "new-tab-result",
       seq: msg.seq,
       ok: true,
-      tabId: tab.id,
-      title: tab.title ?? "",
-      url: tab.url ?? "",
+      tabId: latest.id,
+      title: latest.title ?? "",
+      url: latest.url ?? msg.url ?? "",
     } satisfies NativeResponse);
     return;
   }
@@ -265,12 +362,12 @@ async function handleNative(msg: NativeRequest): Promise<void> {
     return;
   }
   if (msg.t === "screenshot") {
-    const result = await captureScreenshot();
+    const result = await captureScreenshot(msg.maxWidth, msg.quality, msg.ref, msg.selector);
     port?.postMessage({ t: "screenshot-result", seq: msg.seq, ...result } satisfies NativeResponse);
     return;
   }
   if (msg.t === "close-tab") {
-    const tabId = msg.tabId ?? (await resolveTargetTabId());
+    const tabId = msg.tabId ?? (await resolveTargetTabId(true));
     if (tabId === null) {
       port?.postMessage({
         t: "close-tab-result",
@@ -307,7 +404,10 @@ async function handleNative(msg: NativeRequest): Promise<void> {
     const tabId = await requireTarget(msg.seq);
     if (tabId === null) return;
     const world = msg.world === "isolated" ? "ISOLATED" : "MAIN";
-    const out = await runInPage(tabId, world, evalInPage, [msg.code, msg.awaitResult, msg.timeoutMs]);
+    // executeScript 的 args 顶层不允许 undefined:未传 maxChars 时不能放进参数数组
+    const evalArgs: Parameters<typeof evalInPage> = [msg.code, msg.awaitResult, msg.timeoutMs];
+    if (msg.maxChars !== undefined) evalArgs[3] = msg.maxChars;
+    const out = await runInPage(tabId, world, evalInPage, evalArgs);
     port?.postMessage({
       t: "eval-result",
       seq: msg.seq,
@@ -384,8 +484,12 @@ async function handleNative(msg: NativeRequest): Promise<void> {
     const out = await runInPage(tabId, "MAIN", readNetwork, [
       {
         filter: msg.filter,
+        method: msg.method,
+        failedOnly: msg.failedOnly === true,
+        entryId: msg.entryId,
         limit: Math.min(Math.max(msg.limit ?? 20, 1), 100),
         includeBody: msg.includeBody === true,
+        includeHeaders: msg.includeHeaders,
         redact: msg.redact !== false,
         sinceId: msg.sinceId,
         maxBodyChars: 20_000,
@@ -401,6 +505,104 @@ async function handleNative(msg: NativeRequest): Promise<void> {
     } satisfies NativeResponse);
     return;
   }
+  if (msg.t === "console") {
+    const tabId = await requireTarget(msg.seq);
+    if (tabId === null) return;
+    const op = msg.op ?? "list";
+    if (op === "install") {
+      const out = await runInPage(tabId, "MAIN", installConsoleHook, [
+        { maxEntries: CONSOLE_MAX_ENTRIES, maxMsgChars: CONSOLE_MAX_MSG },
+        msg.force === true,
+      ]);
+      const r = out.value as { reused?: boolean; total?: number } | undefined;
+      port?.postMessage({
+        t: "console-result",
+        seq: msg.seq,
+        ok: out.ok,
+        op,
+        message: out.ok
+          ? r
+            ? `控制台钩子已安装(${r.reused ? "复用已有" : "新装/重建"}),缓冲区 ${r.total ?? 0} 条`
+            : "控制台钩子已安装"
+          : out.error,
+      } satisfies NativeResponse);
+      return;
+    }
+    if (op === "clear") {
+      const out = await runInPage(tabId, "MAIN", clearConsole, []);
+      const r = out.value as { cleared?: number } | undefined;
+      port?.postMessage({
+        t: "console-result",
+        seq: msg.seq,
+        ok: out.ok,
+        op,
+        message: out.ok ? `已清空 ${r?.cleared ?? 0} 条` : out.error,
+      } satisfies NativeResponse);
+      return;
+    }
+    const out = await runInPage(tabId, "MAIN", readConsole, [
+      {
+        level: msg.level,
+        filter: msg.filter,
+        limit: Math.min(Math.max(msg.limit ?? 30, 1), 100),
+        sinceId: msg.sinceId,
+      },
+    ]);
+    port?.postMessage({
+      t: "console-result",
+      seq: msg.seq,
+      ok: out.ok,
+      op,
+      snapshot: out.ok ? (out.value as ConsoleReadView) : undefined,
+      message: out.error,
+    } satisfies NativeResponse);
+    return;
+  }
+
+  // 导航类动作(goto/back/refresh)由 background 原生执行:
+  // 1) 即使当前页是 chrome://newtab 或空白页也能正常跳转;
+  // 2) 可等待加载完成,避免 AI 跳转后多一轮 wait_for。
+  if (msg.t === "execute" && (msg.action.action === "goto" || msg.action.action === "back" || msg.action.action === "refresh")) {
+    const allowNonHttp = msg.action.action === "goto";
+    const tabId = msg.tabId ?? (await resolveTargetTabId(allowNonHttp));
+    if (tabId === null) {
+      port?.postMessage({
+        t: "error",
+        seq: msg.seq,
+        message: "没有可控制的标签页:请先打开标签页或用 browser_new_tab 创建",
+      } satisfies NativeResponse);
+      return;
+    }
+    let waiter: { promise: Promise<void>; cancel: () => void } | null = null;
+    try {
+      injectedTabs.delete(tabId);
+      if (msg.action.action === "goto") {
+        if (msg.action.wait !== false) waiter = prepareTabLoadWait(tabId, 12_000);
+        await chrome.tabs.update(tabId, { url: msg.action.url });
+        if (waiter) await waiter.promise;
+      } else if (msg.action.action === "back") {
+        waiter = prepareTabLoadWait(tabId, 8_000);
+        await chrome.tabs.goBack(tabId);
+        await waiter.promise;
+      } else {
+        waiter = prepareTabLoadWait(tabId, 12_000);
+        await chrome.tabs.reload(tabId);
+        await waiter.promise;
+      }
+      port?.postMessage({ t: "execute-result", seq: msg.seq, ok: true } satisfies NativeResponse);
+    } catch (err) {
+      waiter?.cancel();
+      port?.postMessage({
+        t: "execute-result",
+        seq: msg.seq,
+        ok: false,
+        code: "nav-error",
+        detail: String(err),
+      } satisfies NativeResponse);
+    }
+    return;
+  }
+
   const targetTabId = msg.t === "execute" && msg.tabId !== undefined
     ? msg.tabId
     : await resolveTargetTabId();
@@ -408,23 +610,39 @@ async function handleNative(msg: NativeRequest): Promise<void> {
     port?.postMessage({
       t: "error",
       seq: msg.seq,
-      message: "没有可控制的标签页:当前激活标签页需是 http/https 页面,或用 browser_use_tab 固定目标",
+      message: "没有可控制的标签页:当前激活标签页需是 http(s)/file 页面,或用 browser_use_tab 固定目标",
     } satisfies NativeResponse);
     return;
   }
-  await ensureInjected(targetTabId);
+  const inj = await ensureInjected(targetTabId);
+  if (!inj.ok) {
+    port?.postMessage({ t: "error", seq: msg.seq, message: inj.message } satisfies NativeResponse);
+    return;
+  }
   let contentResp: ContentResponse | null = null;
   if (msg.t === "snapshot") {
-    const req: ContentRequest = { kind: "snapshot", seq: msg.seq };
+    const req: ContentRequest = { kind: "snapshot", seq: msg.seq, options: msg.options };
     contentResp = await chrome.tabs.sendMessage(targetTabId, req).catch(() => null);
   } else if (msg.t === "extract") {
-    const req: ContentRequest = { kind: "extract", seq: msg.seq, format: msg.format };
+    const req: ContentRequest = {
+      kind: "extract",
+      seq: msg.seq,
+      format: msg.format,
+      selector: msg.selector,
+      maxChars: msg.maxChars,
+      offset: msg.offset,
+    };
+    contentResp = await chrome.tabs.sendMessage(targetTabId, req).catch(() => null);
+  } else if (msg.t === "inspect") {
+    const req: ContentRequest = { kind: "inspect", seq: msg.seq, ref: msg.ref, selector: msg.selector };
     contentResp = await chrome.tabs.sendMessage(targetTabId, req).catch(() => null);
   } else if (msg.t === "execute") {
     const req: ContentRequest = { kind: "execute", seq: msg.seq, action: msg.action };
     contentResp = await chrome.tabs.sendMessage(targetTabId, req).catch(() => null);
   }
   if (contentResp === null) {
+    // content script 可能因页面刚重载而失联,清除缓存标记以便下次重试注入
+    injectedTabs.delete(targetTabId);
     port?.postMessage({ t: "error", seq: msg.seq, message: "目标标签页不可达(已关闭或页面未就绪)" } satisfies NativeResponse);
     return;
   }
@@ -452,7 +670,35 @@ async function handleNative(msg: NativeRequest): Promise<void> {
       title: contentResp.title,
       content: contentResp.content,
       fallback: contentResp.fallback,
+      totalChars: contentResp.totalChars,
+      offset: contentResp.offset,
+      truncated: contentResp.truncated,
       message: contentResp.message,
+    } satisfies NativeResponse);
+  } else if (contentResp.kind === "inspect-result") {
+    let data: InspectResult | undefined = contentResp.data;
+    if (contentResp.ok && data?.mode === "page") {
+      // 补充 MAIN 世界钩子状态(network/console/webmcp),失败忽略
+      const hookProbe = await runInPage(targetTabId, "MAIN", () => {
+        const g = globalThis as unknown as Record<string, unknown>;
+        const doc = typeof document !== "undefined" ? (document as unknown as Record<string, unknown>) : null;
+        const nav = typeof navigator !== "undefined" ? (navigator as unknown as Record<string, unknown>) : null;
+        return {
+          network: Boolean(g.__browserBridgeNet),
+          console: Boolean(g.__browserBridgeConsole),
+          webmcp: Boolean(doc?.modelContext || nav?.modelContext),
+        };
+      }, []);
+      if (hookProbe.ok && hookProbe.value) {
+        data = { ...data, hooks: hookProbe.value as InspectResult["hooks"] };
+      }
+    }
+    port?.postMessage({
+      t: "inspect-result",
+      seq: contentResp.seq,
+      ok: contentResp.ok,
+      ...(data ? { data } : {}),
+      ...(contentResp.message ? { message: contentResp.message } : {}),
     } satisfies NativeResponse);
   } else if (contentResp.kind === "execute-result") {
     port?.postMessage({
@@ -473,9 +719,11 @@ async function handleNative(msg: NativeRequest): Promise<void> {
 
 // ---------- 页面内执行 / 网络抓包(scripting 注入) ----------
 
-// 网络钩子缓冲区上限:条数 / 单个 body 字符数
+// 网络/控制台钩子缓冲区上限
 const NET_MAX_ENTRIES = 300;
 const NET_MAX_BODY = 200_000;
+const CONSOLE_MAX_ENTRIES = 300;
+const CONSOLE_MAX_MSG = 2000;
 
 interface InjectionOutcome {
   ok: boolean;
@@ -502,8 +750,6 @@ async function runInPage<A extends unknown[], R>(
     const first = results?.[0];
     if (!first) return { ok: false, error: "注入无返回(页面未就绪或其 frame 不可注入)" };
     if (first.error !== undefined) return { ok: false, error: String(first.error) };
-    // 页面正在刷新/导航时,注入会落在被销毁的 frame 上;返回值含 undefined 时
-    // base::Value 转换失败会得到 null —— 两者都当作错误报出来,不要当成"成功但无数据"
     if (first.result === undefined || first.result === null) {
       return { ok: false, error: "注入未返回可用结果(页面可能正在刷新/导航,或返回值无法序列化)" };
     }
@@ -520,7 +766,7 @@ async function requireTarget(seq: number): Promise<number | null> {
     port?.postMessage({
       t: "error",
       seq,
-      message: "没有可控制的标签页:当前激活标签页需是 http/https 页面,或用 browser_use_tab 固定目标",
+      message: "没有可控制的标签页:当前激活标签页需是 http(s)/file 页面,或用 browser_use_tab 固定目标",
     } satisfies NativeResponse);
   }
   return tabId;
@@ -528,7 +774,9 @@ async function requireTarget(seq: number): Promise<number | null> {
 
 // 截图编码上限要为 base64 和 native messaging 的 JSON 开销留出空间。
 const SCREENSHOT_MAX_BYTES = 700 * 1024;
-const SCREENSHOT_QUALITIES = [0.88, 0.82, 0.76, 0.7, 0.64, 0.58, 0.5, 0.42, 0.35, 0.28] as const;
+const DEFAULT_SCREENSHOT_MAX_WIDTH = 1280;
+const DEFAULT_SCREENSHOT_QUALITY = 0.78;
+const SCREENSHOT_QUALITIES = [0.78, 0.68, 0.58, 0.48, 0.38, 0.28] as const;
 
 async function blobToDataUrl(blob: Blob): Promise<string> {
   return await new Promise<string>((resolve, reject) => {
@@ -539,36 +787,105 @@ async function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-async function encodeScreenshot(bitmap: ImageBitmap): Promise<string> {
-  const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("无法创建截图画布");
-
-  ctx.drawImage(bitmap, 0, 0);
-
-  const lossless = await canvas.convertToBlob({ type: "image/png" });
-  if (lossless.size <= SCREENSHOT_MAX_BYTES) return await blobToDataUrl(lossless);
-
-  for (const quality of SCREENSHOT_QUALITIES) {
-    const blob = await canvas.convertToBlob({ type: "image/jpeg", quality });
-    if (blob.size <= SCREENSHOT_MAX_BYTES) return await blobToDataUrl(blob);
-  }
-
-  throw new Error(`保持原始像素后截图仍超过 ${Math.round(SCREENSHOT_MAX_BYTES / 1024)}KB`);
+interface CropRect {
+  sx: number;
+  sy: number;
+  sw: number;
+  sh: number;
 }
 
-async function captureScreenshot(): Promise<{ ok: boolean; dataUrl?: string; message?: string }> {
+async function encodeScreenshot(
+  bitmap: ImageBitmap,
+  maxWidth?: number,
+  quality?: number,
+  crop?: CropRect,
+): Promise<string> {
+  const srcX = crop ? crop.sx : 0;
+  const srcY = crop ? crop.sy : 0;
+  const srcW = crop ? crop.sw : bitmap.width;
+  const srcH = crop ? crop.sh : bitmap.height;
+  const targetMaxW = Math.min(Math.max(maxWidth ?? DEFAULT_SCREENSHOT_MAX_WIDTH, 320), 3840);
+  const startQuality = Math.min(Math.max(quality ?? DEFAULT_SCREENSHOT_QUALITY, 0.2), 0.95);
+
+  // 先按目标宽度缩放(兼顾清晰度、视觉 token 与传输速度);若仍超限再逐级降分辨率
+  let scale = srcW > targetMaxW ? targetMaxW / srcW : 1;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const w = Math.max(1, Math.round(srcW * scale));
+    const h = Math.max(1, Math.round(srcH * scale));
+    const canvas = new OffscreenCanvas(w, h);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("无法创建截图画布");
+    ctx.drawImage(bitmap, srcX, srcY, srcW, srcH, 0, 0, w, h);
+
+    const qualities = [startQuality, ...SCREENSHOT_QUALITIES.filter((q) => q < startQuality)];
+    for (const q of qualities) {
+      const blob = await canvas.convertToBlob({ type: "image/jpeg", quality: q });
+      if (blob.size <= SCREENSHOT_MAX_BYTES) return await blobToDataUrl(blob);
+    }
+    scale *= 0.75;
+  }
+
+  throw new Error(`截图压缩后仍超过 ${Math.round(SCREENSHOT_MAX_BYTES / 1024)}KB`);
+}
+
+async function captureScreenshot(
+  maxWidth?: number,
+  quality?: number,
+  ref?: number,
+  selector?: string,
+): Promise<{ ok: boolean; dataUrl?: string; message?: string }> {
   const tabId = await resolveTargetTabId();
   if (tabId === null) return { ok: false, message: "没有可控制的标签页" };
-  // 截图需要目标页处于激活状态
-  await chrome.tabs.update(tabId, { active: true }).catch(() => {});
-  const png = await (chrome.tabs.captureVisibleTab as unknown as (opts: { format: string }) => Promise<string>)({ format: "png" }).catch(() => null);
-  if (!png) return { ok: false, message: "截图失败(页面不可见?)" };
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) return { ok: false, message: "标签页不存在" };
+  // 截图需要目标页处于所在窗口的激活状态,切 tab 后稍等渲染合成避免截到旧页
+  if (!tab.active) {
+    await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+    if (tab.windowId !== undefined) {
+      await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+
+  // 元素级截图:先滚入视口并获取元素 rect + dpr,捕获后裁剪,大幅省视觉 token
+  let elemBox: { rect: { x: number; y: number; w: number; h: number }; dpr: number } | null = null;
+  if (ref !== undefined || selector !== undefined) {
+    const inj = await ensureInjected(tabId);
+    if (!inj.ok) return { ok: false, message: inj.message };
+    const rectResp = (await chrome.tabs
+      .sendMessage(tabId, { kind: "element-rect", seq: -1, ref, selector } satisfies ContentRequest)
+      .catch(() => null)) as ContentResponse | null;
+    if (!rectResp || rectResp.kind !== "element-rect-result" || !rectResp.ok || !rectResp.rect) {
+      return {
+        ok: false,
+        message: (rectResp?.kind === "element-rect-result" && rectResp.message) || "无法定位目标元素",
+      };
+    }
+    elemBox = { rect: rectResp.rect, dpr: rectResp.dpr ?? 1 };
+    await new Promise((r) => setTimeout(r, 100));
+  }
+
+  const capture = chrome.tabs.captureVisibleTab as unknown as (
+    windowId: number,
+    opts: { format: string },
+  ) => Promise<string>;
+  const png = await capture(tab.windowId, { format: "png" }).catch(() => null);
+  if (!png) return { ok: false, message: "截图失败(页面不可见或窗口已最小化?)" };
   let bitmap: ImageBitmap | null = null;
   try {
     const blob = await (await fetch(png)).blob();
     bitmap = await createImageBitmap(blob);
-    return { ok: true, dataUrl: await encodeScreenshot(bitmap) };
+    let crop: CropRect | undefined;
+    if (elemBox) {
+      const { rect, dpr } = elemBox;
+      const pad = 8;
+      const sx = Math.max(0, Math.min(bitmap.width - 1, Math.floor((rect.x - pad) * dpr)));
+      const sy = Math.max(0, Math.min(bitmap.height - 1, Math.floor((rect.y - pad) * dpr)));
+      const sw = Math.min(bitmap.width - sx, Math.max(1, Math.ceil((rect.w + pad * 2) * dpr)));
+      const sh = Math.min(bitmap.height - sy, Math.max(1, Math.ceil((rect.h + pad * 2) * dpr)));
+      crop = { sx, sy, sw, sh };
+    }
+    return { ok: true, dataUrl: await encodeScreenshot(bitmap, maxWidth, quality, crop) };
   } catch (err) {
     return { ok: false, message: `截图压缩失败: ${String(err)}` };
   } finally {
@@ -592,8 +909,6 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 const KEEPALIVE_ALARM = "keepalive";
 
-// MV3 SW 是懒加载的:重载后 SW 不运行,alarm 也不会被注册,
-// 导致 host 永不自动启动。onInstalled(重载视为 update)会唤醒 SW,确保 alarm 重建。
 function ensureKeepalive(): void {
   chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
 }
@@ -604,7 +919,6 @@ ensureKeepalive();
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== KEEPALIVE_ALARM) return;
-  // 唤醒后确保 host 连接;连不上(host 被杀)则重连
   if (!port) {
     ensurePort();
   } else {
@@ -619,11 +933,12 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // ---------- popup 消息 ----------
 
 chrome.runtime.onMessage.addListener((msg: PopupRequest, _sender, sendResponse) => {
-  const ok = ensurePort();
+  ensurePort();
   if (msg.kind === "set-target") {
     void (async () => {
       const err = await setControlledTab(msg.tabId);
-      if (err) lastError = err;
+      // 成功时清掉历史错误(如受控标签页已关闭的提示),避免 popup 一直显示旧提示
+      lastError = err;
       sendResponse({
         kind: "status",
         connected: port !== null,

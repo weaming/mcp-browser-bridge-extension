@@ -5,46 +5,137 @@ import type { Action } from "./actions";
 
 // ---------- 快照 ----------
 
+export interface SnapshotOptions {
+  viewportOnly?: boolean; // 仅返回视口内元素
+  selector?: string; // 仅扫描匹配 CSS 容器内的可交互元素
+  filter?: string; // 按文本/href/name/tag/role/value 子串过滤(忽略大小写)
+  maxNodes?: number; // 最多返回元素数(默认 120,上限 500)
+  includeRect?: boolean; // 是否包含坐标(默认 false,省 token)
+}
+
 export interface SnapshotNode {
-  ref: number; // 1..N,本轮快照内唯一,按 DOM 顺序
+  ref: number; // 1..N,本轮快照内唯一,按视口优先 + DOM 顺序
   tag: string; // BUTTON/A/INPUT/SELECT/TEXTAREA/...
   type?: string; // input[type]
-  text: string; // text || aria-label || placeholder 去重,≤80 字符
-  href?: string; // a[href],≤200
-  name?: string; // input[name]
+  role?: string; // 非原生语义标签上的 ARIA role(如 div[role=button])
+  text: string; // aria-label || placeholder || label || textContent,≤80 字符
+  href?: string; // a[href](同源简化为相对路径),≤160
+  name?: string; // input/select/textarea[name]
   visible: boolean;
-  rect?: { x: number; y: number; w: number; h: number }; // 视口相对整数坐标
+  rect?: { x: number; y: number; w: number; h: number }; // 视口相对整数坐标(按需返回)
   disabled?: boolean;
   checked?: boolean;
+  expanded?: boolean; // aria-expanded
+  selected?: boolean; // aria-selected
   value?: string; // ≤60
-  opts?: string[]; // select 选项文本,≤8 个
+  opts?: string[]; // select 选项文本,≤10 个
 }
 
 export interface Snapshot {
   url: string;
   title: string;
   ts: number;
-  scroll: { x: number; y: number; vh: number; vw: number };
+  scroll: { x: number; y: number; vh: number; vw: number; sh?: number; sw?: number };
+  totalNodes?: number; // 页面匹配的可交互元素总数(过滤隐藏后)
+  visibleNodes?: number; // 视口内元素数
+  truncated?: boolean; // 是否因 maxNodes 或 viewportOnly 被截断
   nodes: SnapshotNode[];
+}
+
+// ---------- 开发者元素/页面诊断(browser_inspect) ----------
+
+export interface InspectResult {
+  mode: "element" | "page";
+  // element 模式
+  tag?: string;
+  id?: string;
+  classes?: string[];
+  attrs?: Record<string, string>;
+  rect?: { x: number; y: number; w: number; h: number };
+  styles?: Record<string, string>;
+  inShadowDom?: boolean;
+  occludedBy?: string; // 中心点被其它元素遮挡时,记录顶部命中元素
+  outerHtml?: string;
+  // page 模式
+  url?: string;
+  title?: string;
+  readyState?: string;
+  viewport?: { vw: number; vh: number; dpr: number; sw: number; sh: number; sx: number; sy: number };
+  iframes?: { src: string; name?: string }[];
+  storage?: { localKeys: string[]; sessionKeys: string[] };
+  failedResources?: { url: string; initiator: string; status?: number }[];
+  hooks?: { network: boolean; console: boolean; webmcp: boolean };
+}
+
+// ---------- 控制台日志与异常抓包(browser_console) ----------
+
+export type ConsoleLevel = "log" | "info" | "warn" | "error" | "debug" | "exception";
+
+export interface ConsoleEntryView {
+  id: number;
+  level: ConsoleLevel;
+  ts: number;
+  text: string;
+  stack?: string;
+  source?: string;
+}
+
+export interface ConsoleReadView {
+  installed: boolean;
+  installedAt: number | null;
+  total: number;
+  dropped: number;
+  nextId: number;
+  entries: ConsoleEntryView[];
 }
 
 // ---------- content ↔ background ----------
 
 export type ExtractFormat = "markdown" | "html" | "raw"; // raw:原始 body HTML(分析页面结构用)
 
+export interface ExtractOptions {
+  format?: ExtractFormat;
+  selector?: string; // 仅提取指定容器内容
+  maxChars?: number; // 最大返回字符数
+  offset?: number; // 分页起始偏移
+}
+
 export type EvalWorld = "main" | "isolated"; // main=页面真实上下文(可读页面变量);isolated=content script 世界
 
 export type ContentRequest =
   | { kind: "ping"; seq: number }
-  | { kind: "snapshot"; seq: number }
-  | { kind: "extract"; seq: number; format?: ExtractFormat }
+  | { kind: "snapshot"; seq: number; options?: SnapshotOptions }
+  | { kind: "extract"; seq: number; format?: ExtractFormat; selector?: string; maxChars?: number; offset?: number }
+  | { kind: "inspect"; seq: number; ref?: number; selector?: string }
+  | { kind: "element-rect"; seq: number; ref?: number; selector?: string }
   | { kind: "execute"; seq: number; action: Action };
 
 export type ContentResponse =
   | { kind: "pong"; seq: number }
   | { kind: "snapshot"; seq: number; url: string; title: string; snapshot: Snapshot }
   | { kind: "snapshot-error"; seq: number; code: "no-content" | "not-injectable"; message: string }
-  | { kind: "extract-result"; seq: number; ok: boolean; url?: string; title?: string; content?: string; fallback?: boolean; message?: string }
+  | {
+      kind: "extract-result";
+      seq: number;
+      ok: boolean;
+      url?: string;
+      title?: string;
+      content?: string;
+      fallback?: boolean;
+      totalChars?: number;
+      offset?: number;
+      truncated?: boolean;
+      message?: string;
+    }
+  | { kind: "inspect-result"; seq: number; ok: boolean; data?: InspectResult; message?: string }
+  | {
+      kind: "element-rect-result";
+      seq: number;
+      ok: boolean;
+      rect?: { x: number; y: number; w: number; h: number };
+      dpr?: number;
+      message?: string;
+    }
   | {
       kind: "execute-result";
       seq: number;
@@ -127,20 +218,21 @@ export interface TabInfo {
 // ---------- background ↔ host(native messaging 帧) ----------
 
 export type NativeRequest =
-  | { t: "snapshot"; seq: number }
-  | { t: "extract"; seq: number; format?: ExtractFormat }
+  | { t: "snapshot"; seq: number; options?: SnapshotOptions }
+  | { t: "extract"; seq: number; format?: ExtractFormat; selector?: string; maxChars?: number; offset?: number }
+  | { t: "inspect"; seq: number; ref?: number; selector?: string }
   | { t: "execute"; seq: number; action: Action; tabId?: number }
   | { t: "list-tabs"; seq: number }
   | { t: "set-target"; seq: number; tabId: number }
   | { t: "get-target"; seq: number }
-  | { t: "new-tab"; seq: number; url?: string }
+  | { t: "new-tab"; seq: number; url?: string; wait?: boolean; use?: boolean }
   | { t: "close-tab"; seq: number; tabId?: number }
   | { t: "activate-tab"; seq: number; tabId: number }
   | { t: "duplicate-tab"; seq: number; tabId?: number }
   | { t: "pin-tab"; seq: number; tabId?: number; pinned: boolean }
-  | { t: "screenshot"; seq: number }
+  | { t: "screenshot"; seq: number; maxWidth?: number; quality?: number; ref?: number; selector?: string }
   | { t: "get-port"; seq: number }
-  | { t: "eval"; seq: number; code: string; world: EvalWorld; awaitResult: boolean; timeoutMs: number }
+  | { t: "eval"; seq: number; code: string; world: EvalWorld; awaitResult: boolean; timeoutMs: number; maxChars?: number }
   | { t: "reload-ext"; seq: number }
   | {
       t: "net";
@@ -148,9 +240,23 @@ export type NativeRequest =
       op: "install" | "list" | "clear";
       force?: boolean; // install:丢掉旧状态重建(修复被外部改坏的钩子)
       filter?: string;
+      method?: string;
+      failedOnly?: boolean;
+      entryId?: number;
       limit?: number;
       includeBody?: boolean;
+      includeHeaders?: boolean;
       redact?: boolean;
+      sinceId?: number;
+    }
+  | {
+      t: "console";
+      seq: number;
+      op: "install" | "list" | "clear";
+      force?: boolean;
+      level?: ConsoleLevel | "all" | "errors";
+      filter?: string;
+      limit?: number;
       sinceId?: number;
     }
   | {
@@ -166,7 +272,20 @@ export type NativeRequest =
 export type NativeResponse =
   | { t: "snapshot"; seq: number; url: string; title: string; snapshot: Snapshot }
   | { t: "snapshot-error"; seq: number; code: string; message: string }
-  | { t: "extract-result"; seq: number; ok: boolean; url?: string; title?: string; content?: string; fallback?: boolean; message?: string }
+  | {
+      t: "extract-result";
+      seq: number;
+      ok: boolean;
+      url?: string;
+      title?: string;
+      content?: string;
+      fallback?: boolean;
+      totalChars?: number;
+      offset?: number;
+      truncated?: boolean;
+      message?: string;
+    }
+  | { t: "inspect-result"; seq: number; ok: boolean; data?: InspectResult; message?: string }
   | {
       t: "execute-result";
       seq: number;
@@ -201,6 +320,7 @@ export type NativeResponse =
   | { t: "eval-result"; seq: number; ok: boolean; value?: string; error?: string }
   | { t: "reload-result"; seq: number; ok: boolean; message?: string }
   | { t: "net-result"; seq: number; ok: boolean; op: string; snapshot?: NetworkReadView; message?: string }
+  | { t: "console-result"; seq: number; ok: boolean; op: string; snapshot?: ConsoleReadView; message?: string }
   | {
       t: "webmcp-result";
       seq: number;

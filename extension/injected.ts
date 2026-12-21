@@ -1,17 +1,28 @@
 // 注入到页面执行的函数(MAIN world / ISOLATED world)。
 //
-// 约束:这些函数由 chrome.scripting.executeScript 序列化后注入页面,
-// 必须**自包含** —— 不能引用模块作用域的变量/函数,只能用参数、局部变量和页面全局对象。
-// 因此本文件里的辅助逻辑都写成函数内部定义。
+// 关键约束(踩坑点):
+// 1. chrome.scripting.executeScript({func}) 只序列化函数本体,不带模块作用域 ——
+//    注入函数必须 100% 自包含,引用任何模块级变量/正则/helper 都会 ReferenceError 且返回值变 null。
+// 2. 返回值必须纯 JSON 安全、递归不含 undefined 字段 ——
+//    Chrome base::Value 转换遇到任意 undefined 字段会整体失败返回 null(见 tests/injected.test.ts 回归测试)。
 // (type-only import 会被构建擦除,不影响自包含性)
 
-import type { NetworkEntryView, NetworkReadView, WebMcpCallView, WebMcpProbeView, WebMcpToolView } from "../shared/messages";
+import type {
+  ConsoleEntryView,
+  ConsoleLevel,
+  ConsoleReadView,
+  NetworkEntryView,
+  NetworkReadView,
+  WebMcpCallView,
+  WebMcpProbeView,
+  WebMcpToolView,
+} from "../shared/messages";
 
 // ---------- 页面内求值 ----------
 
 // 求值并把结果序列化成 JSON 字符串(避免 structured clone 对 DOM/循环引用报错)
-export function evalInPage(code: string, awaitResult: boolean, timeoutMs: number): Promise<string> {
-  const MAX_STR = 4000;
+export function evalInPage(code: string, awaitResult: boolean, timeoutMs: number, maxChars?: number): Promise<string> {
+  const MAX_STR = Math.min(Math.max(typeof maxChars === "number" ? Math.round(maxChars) : 4000, 200), 50_000);
   const MAX_ITEMS = 100;
   const MAX_DEPTH = 4;
   const seen = new WeakSet<object>();
@@ -87,7 +98,7 @@ export function evalInPage(code: string, awaitResult: boolean, timeoutMs: number
   const finishErr = (err: unknown): string => {
     const e = (err ?? {}) as { name?: string; message?: string; stack?: string };
     const hint = /EvalError|unsafe-eval|Refused to evaluate/i.test(String(e.message ?? err))
-      ? "(页面 CSP 禁止 eval;试试 world=isolated)"
+      ? "(页面 CSP 禁止 eval)"
       : "";
     return json({
       ok: false,
@@ -102,7 +113,22 @@ export function evalInPage(code: string, awaitResult: boolean, timeoutMs: number
       // 间接 eval:在页面全局作用域执行(可访问 window 上的变量/函数)
       ret = (0, eval)(code);
     } catch (err) {
-      return finishErr(err);
+      // 仅在“解析期” SyntaxError(例如顶层 return / await)时自动包一层 IIFE 重试;
+      // 排除运行期 SyntaxError(如 JSON.parse/RegExp),避免二次执行副作用。
+      const errMsg = String((err as Error)?.message ?? "");
+      const errStack = String((err as Error)?.stack ?? "");
+      const hasReturnOrAwait = /(?:^|[^\w$])(?:return|await)(?:[^\w$]|$)/.test(code);
+      const isRuntimeSyntax = /JSON|RegExp|URI/i.test(errMsg) || /at JSON\.parse|at new RegExp/i.test(errStack);
+      if (err instanceof SyntaxError && hasReturnOrAwait && !isRuntimeSyntax) {
+        try {
+          const wrapped = awaitResult ? `(async () => {\n${code}\n})()` : `(() => {\n${code}\n})()`;
+          ret = (0, eval)(wrapped);
+        } catch (err2) {
+          return finishErr(err2);
+        }
+      } else {
+        return finishErr(err);
+      }
     }
     if (!awaitResult) return finishOk(ret);
     try {
@@ -113,10 +139,13 @@ export function evalInPage(code: string, awaitResult: boolean, timeoutMs: number
   };
 
   if (timeoutMs <= 0) return run();
-  const timeout = new Promise<string>((resolve) =>
-    setTimeout(() => resolve(finishErr(new Error(`页面内执行超时(${timeoutMs}ms)`))), timeoutMs),
-  );
-  return Promise.race([run(), timeout]);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<string>((resolve) => {
+    timer = setTimeout(() => resolve(finishErr(new Error(`页面内执行超时(${timeoutMs}ms)`))), timeoutMs);
+  });
+  return Promise.race([run(), timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
 }
 
 // ---------- 网络抓包 ----------
@@ -168,7 +197,12 @@ interface NetState {
 export function installNetworkHook(cfg: NetworkHookConfig, force?: boolean): NetworkHookState {
   const G = globalThis as unknown as Record<string, unknown> & {
     __browserBridgeNet?: NetState;
-    __browserBridgeXhrHooked?: boolean;
+    __browserBridgeOrigFetch?: typeof fetch;
+    __browserBridgeOrigXhr?: {
+      open: XMLHttpRequest["open"];
+      setRequestHeader: XMLHttpRequest["setRequestHeader"];
+      send: XMLHttpRequest["send"];
+    };
   };
 
   const prev = G.__browserBridgeNet;
@@ -177,9 +211,7 @@ export function installNetworkHook(cfg: NetworkHookConfig, force?: boolean): Net
     return { installed: true, reused: true, total: prev.entries.length, installedAt: prev.installedAt };
   }
   if (force === true) {
-    // 重建:旧闭包(旧 fetch 包装器)会继续写进旧数组,对读侧无影响
     delete G.__browserBridgeNet;
-    delete G.__browserBridgeXhrHooked;
   }
 
   const entries: NetEntry[] = [];
@@ -220,6 +252,26 @@ export function installNetworkHook(cfg: NetworkHookConfig, force?: boolean): Net
       if (i > 0) out[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
     }
     return out;
+  };
+  const summarizeBody = (body: unknown): [string, boolean] | null => {
+    if (typeof body === "string") return clipText(body);
+    if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) return clipText(String(body));
+    if (typeof FormData !== "undefined" && body instanceof FormData) {
+      const parts: string[] = [];
+      body.forEach((val, key) => {
+        if (typeof File !== "undefined" && val instanceof File) {
+          parts.push(`${key}=<File ${val.name} ${val.size}B>`);
+        } else {
+          const s = String(val);
+          parts.push(`${key}=${s.length > 80 ? `${s.slice(0, 80)}…` : s}`);
+        }
+      });
+      return clipText(`FormData(${parts.join(", ")})`);
+    }
+    if (typeof Blob !== "undefined" && body instanceof Blob) {
+      return [`<Blob ${body.size}B ${body.type || "application/octet-stream"}>`, false];
+    }
+    return null;
   };
 
   // 旁路读取响应体:文本类记录内容(封顶),二进制只记类型
@@ -271,7 +323,10 @@ export function installNetworkHook(cfg: NetworkHookConfig, force?: boolean): Net
   };
 
   // --- fetch ---
-  const origFetch = (G as { fetch?: typeof fetch }).fetch;
+  if (!G.__browserBridgeOrigFetch && typeof (G as { fetch?: typeof fetch }).fetch === "function") {
+    G.__browserBridgeOrigFetch = (G as { fetch?: typeof fetch }).fetch;
+  }
+  const origFetch = G.__browserBridgeOrigFetch;
   if (typeof origFetch === "function") {
     const patched = function (this: unknown, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
       const started = performance.now();
@@ -292,12 +347,8 @@ export function installNetworkHook(cfg: NetworkHookConfig, force?: boolean): Net
         }
         let requestBody: string | undefined;
         let requestBodyTruncated: boolean | undefined;
-        const body = init?.body;
-        if (typeof body === "string") {
-          [requestBody, requestBodyTruncated] = clipText(body);
-        } else if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) {
-          [requestBody, requestBodyTruncated] = clipText(String(body));
-        }
+        const summarized = summarizeBody(init?.body);
+        if (summarized) [requestBody, requestBodyTruncated] = summarized;
         rec = {
           id: state.nextId++,
           kind: "fetch",
@@ -339,13 +390,18 @@ export function installNetworkHook(cfg: NetworkHookConfig, force?: boolean): Net
 
   // --- XMLHttpRequest ---
   const XP = (globalThis as unknown as { XMLHttpRequest?: { prototype: XMLHttpRequest } }).XMLHttpRequest?.prototype;
-  if (XP && !G.__browserBridgeXhrHooked) {
+  if (XP) {
     type XhrTagged = XMLHttpRequest & {
       __bbReq?: { method: string; url: string; requestHeaders: Record<string, string> };
     };
-    const origOpen = XP.open;
-    const origSetHeader = XP.setRequestHeader;
-    const origSend = XP.send;
+    if (!G.__browserBridgeOrigXhr) {
+      G.__browserBridgeOrigXhr = {
+        open: XP.open,
+        setRequestHeader: XP.setRequestHeader,
+        send: XP.send,
+      };
+    }
+    const { open: origOpen, setRequestHeader: origSetHeader, send: origSend } = G.__browserBridgeOrigXhr;
 
     XP.open = function (this: XhrTagged, method: string, url: string | URL, ...rest: unknown[]): void {
       try {
@@ -378,16 +434,14 @@ export function installNetworkHook(cfg: NetworkHookConfig, force?: boolean): Net
         durationMs: null,
         requestHeaders: meta.requestHeaders,
       };
-      if (typeof body === "string") {
-        const [s, tr] = clipText(body);
-        rec.requestBody = s;
-        rec.requestBodyTruncated = tr;
-      }
+      const summarized = summarizeBody(body);
+      if (summarized) [rec.requestBody, rec.requestBodyTruncated] = summarized;
       push(rec);
       const xhr = this;
       const onDone = (): void => {
         try {
           rec.status = xhr.status;
+          rec.ok = xhr.status >= 200 && xhr.status < 300;
           rec.durationMs = Math.round(performance.now() - started);
           rec.responseHeaders = parseRawHeaders(xhr.getAllResponseHeaders());
           const rt = String(xhr.responseType || "");
@@ -417,7 +471,6 @@ export function installNetworkHook(cfg: NetworkHookConfig, force?: boolean): Net
       }
       return (origSend as (...a: unknown[]) => void).apply(this, [body]);
     };
-    G.__browserBridgeXhrHooked = true;
   }
 
   return { installed: true, reused: false, total: 0, installedAt: state.installedAt };
@@ -425,22 +478,21 @@ export function installNetworkHook(cfg: NetworkHookConfig, force?: boolean): Net
 
 export interface NetworkReadOptions {
   filter?: string;
+  method?: string;
+  failedOnly?: boolean;
+  entryId?: number;
   limit: number;
   includeBody: boolean;
+  includeHeaders?: boolean;
   redact: boolean;
   sinceId?: number;
   maxBodyChars: number;
 }
 
 // 读取缓冲区(不改变缓冲区内容);redact=true 时掩掉凭据类 header 的值
-//
-// 自包含约束:本函数只被 chrome.scripting.executeScript 序列化函数本体后注入,
-// 因此**所有**辅助(正则、清洗、截断)都必须定义在函数内部 —— 引用模块作用域的
-// 变量/函数会直接 ReferenceError,症状是工具报"注入未返回可用结果"。
 export function readNetwork(opts: NetworkReadOptions): NetworkReadView {
   const SECRET_HEADERS =
     /^(authorization|cookie|set-cookie|proxy-authorization|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token)$/i;
-  // 保证返回值 JSON 安全:丢掉值为 undefined 的字段
   const sanitize = (value: unknown): NetworkReadView => JSON.parse(JSON.stringify(value)) as NetworkReadView;
 
   const state = (globalThis as unknown as { __browserBridgeNet?: NetState }).__browserBridgeNet;
@@ -460,12 +512,23 @@ export function readNetwork(opts: NetworkReadOptions): NetworkReadView {
   const trim = (s?: string): string | undefined =>
     typeof s === "string" && s.length > opts.maxBodyChars ? `${s.slice(0, opts.maxBodyChars)}…(截断)` : s;
 
+  const wantMethod = opts.method ? opts.method.toUpperCase() : "";
+  const wantSingle = opts.entryId !== undefined;
+  // 与 host 默认保持一致:仅在查单条(entryId)、includeBody=true 或显式 includeHeaders=true 时附带 headers
+  const wantHeaders = wantSingle ? true : typeof opts.includeHeaders === "boolean" ? opts.includeHeaders : opts.includeBody;
+  const wantBody = wantSingle ? true : opts.includeBody;
+
   const selected = state.entries
-    .filter(
-      (e) =>
-        (opts.sinceId === undefined || e.id > opts.sinceId) &&
-        (!opts.filter || String(e.url).includes(opts.filter)),
-    )
+    .filter((e) => {
+      if (wantSingle) return e.id === opts.entryId;
+      if (opts.sinceId !== undefined && e.id <= opts.sinceId) return false;
+      if (opts.filter && !String(e.url).includes(opts.filter)) return false;
+      if (wantMethod && e.method.toUpperCase() !== wantMethod) return false;
+      if (opts.failedOnly && !(e.error !== undefined || e.ok === false || (e.status !== null && e.status >= 400))) {
+        return false;
+      }
+      return true;
+    })
     .slice(-opts.limit)
     .map((e) => {
       const out: NetworkEntryView = {
@@ -478,14 +541,13 @@ export function readNetwork(opts: NetworkReadOptions): NetworkReadView {
         durationMs: e.durationMs,
         startTs: e.startTs,
       };
-      // 注意:值为 undefined 的字段绝不能出现在返回值里 ——
-      // chrome.scripting.executeScript 的返回值走 base::Value 转换,不支持 undefined,
-      // 会把整个结果变成 null(症状:工具报"未返回数据")。只写实际有值的字段。
-      if (e.requestHeaders) out.requestHeaders = headers(e.requestHeaders);
-      if (e.responseHeaders) out.responseHeaders = headers(e.responseHeaders);
+      if (wantHeaders) {
+        if (e.requestHeaders) out.requestHeaders = headers(e.requestHeaders);
+        if (e.responseHeaders) out.responseHeaders = headers(e.responseHeaders);
+      }
       if (e.error !== undefined) out.error = String(e.error);
       if (e.note !== undefined) out.note = String(e.note);
-      if (opts.includeBody) {
+      if (wantBody) {
         if (e.requestBody !== undefined) out.requestBody = trim(e.requestBody);
         if (e.responseBody !== undefined) out.responseBody = trim(e.responseBody);
         if (e.responseBodyTruncated !== undefined) out.responseBodyTruncated = e.responseBodyTruncated;
@@ -512,12 +574,209 @@ export function clearNetwork(): { installed: boolean; cleared: number } {
   return { installed: true, cleared: n };
 }
 
+// ---------- 控制台日志与异常抓包(browser_console) ----------
+
+export interface ConsoleHookConfig {
+  maxEntries: number;
+  maxMsgChars: number;
+}
+
+export interface ConsoleHookState {
+  installed: boolean;
+  reused: boolean;
+  total: number;
+  installedAt: number | null;
+}
+
+interface ConsoleState {
+  version: number;
+  installedAt: number;
+  entries: ConsoleEntryView[];
+  dropped: number;
+  nextId: number;
+  config: ConsoleHookConfig;
+  cleanup?: () => void;
+}
+
+// 拦截 console.log/info/warn/error/debug 以及 window error / unhandledrejection。
+// 必须 100% 自包含。
+export function installConsoleHook(cfg: ConsoleHookConfig, force?: boolean): ConsoleHookState {
+  const G = globalThis as unknown as Record<string, unknown> & {
+    __browserBridgeConsole?: ConsoleState;
+    __browserBridgeOrigConsole?: Record<string, (...a: unknown[]) => void>;
+  };
+
+  const prev = G.__browserBridgeConsole;
+  if (prev && prev.version === 1 && force !== true) {
+    prev.config = cfg;
+    return { installed: true, reused: true, total: prev.entries.length, installedAt: prev.installedAt };
+  }
+  if (prev?.cleanup) {
+    try {
+      prev.cleanup();
+    } catch {
+      // 忽略清理异常
+    }
+  }
+
+  const entries: ConsoleEntryView[] = [];
+  const state: ConsoleState = {
+    version: 1,
+    installedAt: Date.now(),
+    entries,
+    dropped: 0,
+    nextId: 1,
+    config: { maxEntries: cfg.maxEntries, maxMsgChars: cfg.maxMsgChars },
+  };
+  G.__browserBridgeConsole = state;
+
+  const clip = (s: string): string =>
+    s.length > state.config.maxMsgChars ? `${s.slice(0, state.config.maxMsgChars)}…` : s;
+
+  const formatArg = (v: unknown): string => {
+    if (v === null) return "null";
+    if (v === undefined) return "undefined";
+    const t = typeof v;
+    if (t === "string") return v as string;
+    if (t === "number" || t === "boolean" || t === "bigint" || t === "symbol") return String(v);
+    if (v instanceof Error) return `${v.name}: ${v.message}`;
+    if (typeof Element !== "undefined" && v instanceof Element) {
+      return `<${v.tagName.toLowerCase()}${v.id ? `#${v.id}` : ""}>`;
+    }
+    try {
+      const seen = new WeakSet<object>();
+      return JSON.stringify(v, (_k, val) => {
+        if (typeof val === "object" && val !== null) {
+          if (seen.has(val as object)) return "[Circular]";
+          seen.add(val as object);
+        }
+        return val;
+      });
+    } catch {
+      return String(v);
+    }
+  };
+
+  const push = (level: ConsoleLevel, text: string, extra?: { stack?: string; source?: string }): void => {
+    const rec: ConsoleEntryView = {
+      id: state.nextId++,
+      level,
+      ts: Date.now(),
+      text: clip(text),
+      ...(extra?.stack ? { stack: clip(extra.stack) } : {}),
+      ...(extra?.source ? { source: extra.source } : {}),
+    };
+    entries.push(rec);
+    while (entries.length > state.config.maxEntries) {
+      entries.shift();
+      state.dropped++;
+    }
+  };
+
+  const levels = ["log", "info", "warn", "error", "debug"] as const;
+  const con = globalThis.console as unknown as Record<string, (...a: unknown[]) => void> | undefined;
+  if (con) {
+    if (!G.__browserBridgeOrigConsole) {
+      const orig: Record<string, (...a: unknown[]) => void> = {};
+      for (const lv of levels) {
+        if (typeof con[lv] === "function") orig[lv] = con[lv].bind(con);
+      }
+      G.__browserBridgeOrigConsole = orig;
+    }
+    const orig = G.__browserBridgeOrigConsole;
+    for (const lv of levels) {
+      const fn = orig[lv];
+      if (!fn) continue;
+      con[lv] = (...args: unknown[]) => {
+        try {
+          const text = args.map(formatArg).join(" ");
+          const errObj = args.find((a) => a instanceof Error) as Error | undefined;
+          push(lv, text, errObj?.stack ? { stack: String(errObj.stack).split("\n").slice(0, 5).join("\n") } : undefined);
+        } catch {
+          // 抓包异常不影响页面自身日志
+        }
+        return fn(...args);
+      };
+    }
+  }
+
+  const onError = (ev: Event): void => {
+    const e = ev as ErrorEvent;
+    const msg = e.message || String(e.error ?? "Uncaught error");
+    const src = e.filename ? `${e.filename}:${e.lineno ?? 0}:${e.colno ?? 0}` : undefined;
+    const stack = e.error instanceof Error && e.error.stack ? String(e.error.stack).split("\n").slice(0, 5).join("\n") : undefined;
+    push("exception", msg, { stack, source: src });
+  };
+  const onRejection = (ev: Event): void => {
+    const e = ev as PromiseRejectionEvent;
+    const reason = e.reason;
+    const msg = reason instanceof Error ? `${reason.name}: ${reason.message}` : `UnhandledRejection: ${formatArg(reason)}`;
+    const stack = reason instanceof Error && reason.stack ? String(reason.stack).split("\n").slice(0, 5).join("\n") : undefined;
+    push("exception", msg, { stack });
+  };
+
+  if (typeof globalThis.addEventListener === "function") {
+    globalThis.addEventListener("error", onError);
+    globalThis.addEventListener("unhandledrejection", onRejection);
+    state.cleanup = () => {
+      globalThis.removeEventListener("error", onError);
+      globalThis.removeEventListener("unhandledrejection", onRejection);
+    };
+  }
+
+  return { installed: true, reused: false, total: 0, installedAt: state.installedAt };
+}
+
+export interface ConsoleReadOptions {
+  level?: ConsoleLevel | "all" | "errors";
+  filter?: string;
+  limit?: number;
+  sinceId?: number;
+}
+
+export function readConsole(opts: ConsoleReadOptions = {}): ConsoleReadView {
+  const sanitize = (v: unknown): ConsoleReadView => JSON.parse(JSON.stringify(v)) as ConsoleReadView;
+  const state = (globalThis as unknown as { __browserBridgeConsole?: ConsoleState }).__browserBridgeConsole;
+  if (!state) {
+    return sanitize({ installed: false, installedAt: null, total: 0, dropped: 0, nextId: 0, entries: [] });
+  }
+  const q = opts.filter?.toLowerCase() ?? "";
+  const lv = opts.level ?? "all";
+  const limit = Math.min(Math.max(opts.limit ?? 30, 1), 100);
+  const selected = state.entries
+    .filter((e) => {
+      if (opts.sinceId !== undefined && e.id <= opts.sinceId) return false;
+      if (lv === "errors") {
+        if (e.level !== "error" && e.level !== "exception") return false;
+      } else if (lv !== "all" && e.level !== lv) {
+        return false;
+      }
+      if (q && !e.text.toLowerCase().includes(q) && !(e.stack?.toLowerCase().includes(q) ?? false)) return false;
+      return true;
+    })
+    .slice(-limit);
+
+  return sanitize({
+    installed: true,
+    installedAt: state.installedAt,
+    total: state.entries.length,
+    dropped: state.dropped,
+    nextId: state.nextId,
+    entries: selected,
+  });
+}
+
+export function clearConsole(): { installed: boolean; cleared: number } {
+  const state = (globalThis as unknown as { __browserBridgeConsole?: ConsoleState }).__browserBridgeConsole;
+  if (!state) return { installed: false, cleared: 0 };
+  const n = state.entries.length;
+  state.entries.length = 0;
+  state.dropped = 0;
+  return { installed: true, cleared: n };
+}
+
 // ---------- WebMCP(页面经 document.modelContext 注册的工具) ----------
 
-// 探测当前页面注册的 WebMCP 工具列表。按需注入的**纯只读**操作:
-// 只调 getTools() 做快照,不注册工具、不加监听器、不写任何页面全局状态。
-// 返回值 JSON 安全:RegisteredTool 里的 window/execute 不可序列化,丢弃;
-// 每个工具单独容错,一个坏 schema 不影响整个列表。
 export async function readWebMcpTools(): Promise<WebMcpProbeView> {
   const sanitize = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
   const documentModelContext =
@@ -552,8 +811,6 @@ export async function readWebMcpTools(): Promise<WebMcpProbeView> {
         };
         if (typeof t.title === "string" && t.title) view.title = t.title;
         if (t.inputSchema !== undefined && t.inputSchema !== null) {
-          // schema 可能含不可序列化结构,失败则丢弃该字段而不是丢掉整个工具;
-          // 有的实现/页面把 schema 存成 JSON 字符串,先尝试 parse 回对象
           try {
             let schema: unknown = t.inputSchema;
             if (typeof schema === "string") schema = JSON.parse(schema);
@@ -588,8 +845,6 @@ export async function readWebMcpTools(): Promise<WebMcpProbeView> {
   }
 }
 
-// 调用页面注册的 WebMCP 工具。仍是按需注入:临时 getTools() 定位工具后
-// executeTool() 一次,不缓存工具引用、不残留任何状态。
 export async function callWebMcpTool(name: string, args: unknown, timeoutMs: number): Promise<WebMcpCallView> {
   const sanitize = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
   const fail = (error: string, available?: string[]): WebMcpCallView =>
@@ -614,17 +869,13 @@ export async function callWebMcpTool(name: string, args: unknown, timeoutMs: num
 
   const started = Date.now();
   const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
-  // 不能只靠 executeTool 响应 AbortSignal —— 实现可能忽略 signal 挂死,
-  // 所以用 race 兜底保证本函数一定在 timeoutMs 后返回;abort 只是尽力协作取消。
   let raceTimer: ReturnType<typeof setTimeout> | null = null;
   const run = async (): Promise<unknown> => {
     const input = (args ?? {}) as object;
     try {
-      // Chrome DevTrial 实测签名:executeTool(tool, inputJsonString),绑定层负责 parse
       return await ctx.executeTool(tool, JSON.stringify(input));
     } catch (err) {
       const msg = String((err as Error)?.message ?? err);
-      // 绑定层 parse 失败发生在工具执行前(无副作用),按草案签名(对象直传)重试
       if (/parse input arguments/i.test(msg)) {
         return await ctx.executeTool(tool, input, ac ? { signal: ac.signal } : undefined);
       }
@@ -641,8 +892,6 @@ export async function callWebMcpTool(name: string, args: unknown, timeoutMs: num
         }, timeoutMs);
       }),
     ]) as unknown;
-    // 工具(或 Chrome 绑定)常把结果包成 MCP 风格 {content:[{type:"text",...}], isError?}
-    // 再整体字符串化:解出内层文本;isError:true 映射为 ok:false(工具级失败)
     let resultStr = String(result);
     let toolIsError = false;
     try {

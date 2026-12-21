@@ -73,27 +73,29 @@ url = "http://127.0.0.1:1234/mcp"
 | `browser_activate_tab` | `tabId` | 激活标签页给用户看,不改控制目标 |
 | `browser_duplicate_tab` | `tabId?` | 复制标签页(缺省复制受控页) |
 | `browser_pin_tab` | `tabId?`, `pinned?` | 固定/取消固定标签页 |
-| `browser_snapshot` | — | 可交互元素快照(ref 编号+坐标) |
-| `browser_extract` | `format?`(markdown\|html\|raw) | 提取正文;对话页(ChatGPT/Gemini)按问答轮次组装;format=html 返回净化 HTML,raw 返回原始 body HTML |
-| `browser_screenshot` | — | 可视区截图(dataUrl,视觉理解复杂布局) |
+| `browser_snapshot` | `max_nodes?`, `viewport_only?`, `selector?`, `filter?`, `include_rect?` | 可交互元素快照(默认最多 120 个、省去坐标省 token,穿透 Shadow DOM,支持关键词过滤与按需返回坐标) |
+| `browser_extract` | `format?`(markdown\|html\|raw), `selector?`, `max_chars?`, `offset?` | 提取正文(默认上限 16000 字符、支持分页与局部 `selector` 穿透 Shadow DOM);对话页按问答轮次组装 |
+| `browser_screenshot` | `max_width?`, `quality?`, `ref?`, `selector?` | 截图存本地缓存并返回路径(默认 1280px JPEG 压缩省视觉 token;传 `ref`/`selector` 可只裁目标元素) |
 | `browser_url` | — | 查询当前控制页 URL 与标题(轻量) |
-| `browser_click` | `ref`, `button?` | 点击 |
-| `browser_dblclick` | `ref` | 双击 |
-| `browser_type` | `ref`, `text`, `clear?` | 输入(兼容 React 受控输入) |
-| `browser_form_fill` | `fields[]` | 批量填写多个字段 |
+| `browser_click` | `ref`, `button?`, `snapshot?` | 点击(支持 `snapshot=true` 一步附带更新快照) |
+| `browser_dblclick` | `ref`, `snapshot?` | 双击 |
+| `browser_type` | `ref`, `text`, `clear?`, `submit?`, `snapshot?` | 输入(兼容 React 受控输入,`submit=true` 输完按 Enter) |
+| `browser_form_fill` | `fields[]`, `submit_ref?`, `snapshot?` | 批量填写最多 50 个字段(支持文本/下拉/勾选框与可选提交) |
 | `browser_upload_files` | `ref`, `paths[]` | 一次为文件输入框选择本机文件（绝对路径，最多 100 个、合计 64 MiB） |
-| `browser_press` / `browser_key` | `key`, `modifiers?` | 按键(支持 ctrl/shift/alt/meta) |
-| `browser_select` | `ref`, `value` | 下拉框 |
-| `browser_scroll` | `dir`, `amount?`, `ref?` | 滚动 |
-| `browser_hover` | `ref` | 悬停 |
+| `browser_key` | `key`, `modifiers?`, `snapshot?` | 按键与快捷键(支持功能键/方向键/单字符 + ctrl/shift/alt/meta) |
+| `browser_select` | `ref`, `value`, `snapshot?` | 下拉框 |
+| `browser_scroll` | `dir`, `amount?`, `ref?`, `snapshot?` | 滚动 |
+| `browser_hover` | `ref`, `snapshot?` | 悬停 |
 | `browser_highlight` | `ref` | 高亮元素 1s(用户可见 AI 操作位置) |
 | `browser_drag` | `fromRef`, `toRef` | HTML5 拖拽 |
-| `browser_goto` | `url` | 跳转到指定 URL |
-| `browser_back` | — | 浏览器后退 |
-| `browser_refresh` | — | 刷新页面 |
-| `browser_wait_for` | `ms` 或 `selector` 或 `text`(三选一,不可组合) | 等待:定时(ms≤60s),或等元素出现,或等页面文本出现(UI 条件最多 5s) |
-| `browser_eval` | `code`, `world?`(main\|isolated), `await?`, `timeout_ms?` | 在页面执行 JS(默认 main=真实页面上下文,可读 localStorage/页面变量、改 DOM);结果 JSON 化返回,循环引用/函数/DOM 都能安全序列化 |
-| `browser_network` | `op?`(list\|install\|clear), `filter?`, `limit?`, `include_body?`, `redact?`, `since_id?` | 查看页面真实网络请求。`install` 装一次钩子后,fetch/XHR 全部记录(含流式 SSE 响应体);默认对 authorization/cookie/api-key 等 header 打码 |
+| `browser_goto` | `url`, `wait?`, `snapshot?` | 跳转到 `http(s)://` 或 `file://` URL(默认等加载完成) |
+| `browser_back` | `snapshot?` | 浏览器后退 |
+| `browser_refresh` | `snapshot?` | 刷新页面 |
+| `browser_wait_for` | `ms` 或 `selector` 或 `text`(三选一), `timeout_ms?`, `gone?`, `snapshot?` | 等待:定时(ms≤60s),或等元素/文本出现或消失(UI 条件默认 5s、上限 30s) |
+| `browser_eval` | `code`, `world?`(main\|isolated), `await?`, `timeout_ms?`, `max_chars?` | 在页面执行 JS(默认 main=真实页面上下文,支持 `return`/顶层 `await` 自动包裹);结果 JSON 化并按 `max_chars` 截断 |
+| `browser_network` | `op?`(list\|install\|clear), `filter?`, `method?`, `failed_only?`, `entry_id?`, `limit?`, `include_body?`, `include_headers?`, `redact?`, `since_id?` | 查看页面真实网络请求。`install` 装一次钩子后记录 fetch/XHR(含流式 SSE);默认省去 headers/body 省 token,可按 `entry_id` 细查单条,凭据 header 默认打码 |
+| `browser_console` | `op?`(list\|install\|clear), `level?`(all\|errors\|log\|info\|warn\|error\|debug\|exception), `filter?`, `limit?`, `since_id?` | 捕获并查看页面 `console.*` 与未捕获异常/Promise 拒绝 |
+| `browser_inspect` | `ref?`, `selector?` | 开发者诊断:无参看页面概览(URL/标题/readyState/视口与滚动/iframe/storage 键/失败资源/钩子状态);传 `ref` 或 `selector` 看标签、class、属性、rect、计算样式、Shadow DOM 与遮挡情况、outerHtml |
 | `browser_webmcp_list` | — | 探测当前页面经 WebMCP(`document.modelContext`,W3C webmcp)注册的工具:名称/描述/参数 JSON Schema/annotations。按需注入只读脚本快照一次,不注册、不留监听器;页面未暴露 API(需 Chrome 146+ 开启 WebMCP)时返回 `supported:false` |
 | `browser_webmcp_call` | `name`, `args?`, `timeout_ms?` | 调用页面注册的 WebMCP 工具,返回字符串化执行结果;先 `browser_webmcp_list` 拿 name 与 inputSchema |
 | `browser_reload_extension` | — | 重载扩展使磁盘上的新代码生效(改完扩展文件后用,≤30s 自动重连) |
@@ -177,7 +179,7 @@ bun test                         # 单元 + MCP API 集成测试(无需浏览器
 | `Invalid native messaging host name` | host 名含连字符(旧版本) | 更新到新版(host 名 `com.browserbridge`) |
 | 扩展 ID 不匹配 | 用旧版 manifest 加载 | 重新下载扩展,或 install-host 传参 `install-host.sh <你的ID>` |
 | MCP 连不上 | host 未运行 | 先打开浏览器+扩展(host 由 Chrome 拉起) |
-| 目标标签页不可达 | 页面未就绪/不是 http(s) | 等页面加载,或用 `browser_use_tab` 固定 |
+| 目标标签页不可达 | 页面未就绪、不是 `http(s)/file` 或 `file://` 未授权 | 等页面加载、用 `browser_use_tab` 固定,或在 `chrome://extensions` 开启「允许访问文件网址」 |
 
 ## License
 

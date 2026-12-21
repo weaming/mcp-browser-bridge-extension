@@ -125,8 +125,12 @@ describe("MCP protocol", () => {
     expect(names).toContain("browser_wait_for");
     expect(names).toContain("browser_eval");
     expect(names).toContain("browser_network");
+    expect(names).toContain("browser_console");
+    expect(names).toContain("browser_inspect");
+    expect(names).toContain("browser_key");
     expect(names).toContain("browser_webmcp_list");
     expect(names).toContain("browser_webmcp_call");
+    expect(names).not.toContain("browser_press");
     expect(names).not.toContain("browser_wait");
   });
 
@@ -346,5 +350,80 @@ describe("MCP protocol", () => {
     const text = (resp.result as { content: { text: string }[] }).content[0].text;
     expect(text).toContain("mock-result(mock_search)");
     expect(text).toContain('"query":"socks"');
+  });
+
+  test("browser_snapshot 默认省去坐标以省 token,支持 include_rect 与 filter", async () => {
+    const compact = await mcp("tools/call", { name: "browser_snapshot", arguments: {} });
+    const compactText = (compact.result as { content: { text: string }[] }).content[0].text;
+    expect(compactText).not.toContain("@(10,10");
+
+    const withRect = await mcp("tools/call", { name: "browser_snapshot", arguments: { include_rect: true } });
+    const rectText = (withRect.result as { content: { text: string }[] }).content[0].text;
+    expect(rectText).toContain("@(10,10 80x32)");
+
+    const filtered = await mcp("tools/call", { name: "browser_snapshot", arguments: { filter: "搜索" } });
+    const filteredText = (filtered.result as { content: { text: string }[] }).content[0].text;
+    expect(filteredText).toContain("搜索");
+    expect(filteredText).not.toContain("登录");
+  });
+
+  test("browser_click 支持 snapshot=true 一步返回更新快照", async () => {
+    const resp = await mcp("tools/call", { name: "browser_click", arguments: { ref: 1, snapshot: true } });
+    const text = (resp.result as { content: { text: string }[] }).content[0].text;
+    expect(text).toContain("ok");
+    expect(text).toContain("Mock Page");
+    expect(text).toContain('[1] <BUTTON> "登录"');
+  });
+
+  test("browser_key 支持单字符快捷键(meta+k)", async () => {
+    const resp = await mcp("tools/call", { name: "browser_key", arguments: { key: "k", modifiers: ["meta"] } });
+    const text = (resp.result as { content: { text: string }[] }).content[0].text;
+    expect(text).toBe("ok");
+  });
+
+  test("browser_console 支持 install/list/level=errors/clear", async () => {
+    const inst = await mcp("tools/call", { name: "browser_console", arguments: { op: "install" } });
+    expect((inst.result as { content: { text: string }[] }).content[0].text).toContain("mock console install");
+
+    const errs = await mcp("tools/call", { name: "browser_console", arguments: { level: "errors" } });
+    const errText = (errs.result as { content: { text: string }[] }).content[0].text;
+    expect(errText).toContain("[error]");
+    expect(errText).toContain("mock boom");
+    expect(errText).not.toContain("app mounted");
+  });
+
+  test("browser_inspect 支持页面概览与元素诊断", async () => {
+    const page = await mcp("tools/call", { name: "browser_inspect", arguments: {} });
+    const pageText = (page.result as { content: { text: string }[] }).content[0].text;
+    expect(pageText).toContain("viewport: 1200x800 @2x");
+    expect(pageText).toContain("localStorage(2)=[theme, token]");
+    expect(pageText).toContain("hooks: network=true console=true webmcp=true");
+
+    const elem = await mcp("tools/call", { name: "browser_inspect", arguments: { selector: "#login-btn" } });
+    const elemText = (elem.result as { content: { text: string }[] }).content[0].text;
+    expect(elemText).toContain("<BUTTON#login-btn.btn.primary>");
+    expect(elemText).toContain("display:inline-flex");
+  });
+
+  test("browser_network 默认省去 headers 省 token,entry_id/failed_only 可精准过滤", async () => {
+    const list = await mcp("tools/call", { name: "browser_network", arguments: {} });
+    const listText = (list.result as { content: { text: string }[] }).content[0].text;
+    expect(listText).toContain("POST https://example.com/mock/api → 200");
+    expect(listText).not.toContain("req-headers");
+
+    const byId = await mcp("tools/call", { name: "browser_network", arguments: { entry_id: 1 } });
+    const byIdText = (byId.result as { content: { text: string }[] }).content[0].text;
+    expect(byIdText).toContain("authorization=«redacted»");
+
+    const failed = await mcp("tools/call", { name: "browser_network", arguments: { failed_only: true } });
+    expect((failed.result as { content: { text: string }[] }).content[0].text).toContain("无匹配记录");
+  });
+
+  test("browser_screenshot 支持元素级 selector 截图,browser_eval 支持 max_chars", async () => {
+    const shot = await mcp("tools/call", { name: "browser_screenshot", arguments: { selector: "#login-btn" } });
+    expect((shot.result as { content: { text: string }[] }).content[0].text).toContain("已保存截图:");
+
+    const ev = await mcp("tools/call", { name: "browser_eval", arguments: { code: "1+1", max_chars: 1000 } });
+    expect((ev.result as { content: { text: string }[] }).content[0].text).toContain("ok · string");
   });
 });

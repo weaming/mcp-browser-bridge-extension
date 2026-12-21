@@ -1,11 +1,15 @@
 // 正文提取:普通文章页走 Readability;对话站(ChatGPT/Gemini/Google AI 模式)Readability 会丢弃对话轮次,
 // 按站点规则直接组装 Markdown,仅复用库的 htmlToMarkdown。
+// 支持 selector 局部提取与 offset/maxChars 分页,兼顾完整度与 token 控制。
 
 import { extract, htmlToMarkdown } from "@weaming/readability-markdown";
-import type { ContentResponse, ExtractFormat } from "../shared/messages";
+import type { ContentResponse, ExtractFormat, ExtractOptions } from "../shared/messages";
 
+const DEFAULT_EXTRACT_CHARS = 16_000;
 const MAX_EXTRACT_CHARS = 100_000;
-const MAX_RAW_CHARS = 1_000_000;
+// Chrome Native Messaging 单帧上限 1 MiB;CJK 字符 UTF-8 占 3 字节,raw 模式封顶 300k 字符以保证安全
+const DEFAULT_RAW_CHARS = 50_000;
+const MAX_RAW_CHARS = 300_000;
 
 // 操作按钮、图标、读屏文本、引用来源角标等界面噪音
 const NOISE_SELECTOR = [
@@ -29,7 +33,42 @@ const NOISE_SELECTOR = [
 
 const LINE_BLOCK_TAG = /^(P|DIV|LI)$/;
 
-function okResult(content: string, opts: { title?: string; fallback?: boolean } = {}): ContentResponse {
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+// 穿透 open Shadow DOM 查找元素(snapshot/inspect/extract 共用)
+export function querySelectorDeep(root: Document | Element | ShadowRoot, selector: string): Element | null {
+  const direct = root.querySelector(selector);
+  if (direct) return direct;
+  for (const el of root.querySelectorAll("*")) {
+    if (el.shadowRoot) {
+      const found = querySelectorDeep(el.shadowRoot, selector);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function sliceAndBuildResult(
+  full: string,
+  opts: { title?: string; fallback?: boolean; offset: number; maxChars: number },
+): ContentResponse {
+  const totalChars = full.length;
+  let start = Math.min(Math.max(0, opts.offset), totalChars);
+  // 避免在 UTF-16 代理对(emoji 等)中间切开
+  if (start > 0 && start < totalChars && isLowSurrogate(full.charCodeAt(start)) && isHighSurrogate(full.charCodeAt(start - 1))) {
+    start -= 1;
+  }
+  let end = Math.min(start + opts.maxChars, totalChars);
+  if (end > start && end < totalChars && isHighSurrogate(full.charCodeAt(end - 1)) && isLowSurrogate(full.charCodeAt(end))) {
+    end -= 1;
+  }
+  const content = full.slice(start, end);
+  const truncated = end < totalChars;
   return {
     kind: "extract-result",
     seq: 0,
@@ -37,6 +76,9 @@ function okResult(content: string, opts: { title?: string; fallback?: boolean } 
     url: location.href,
     title: opts.title ?? document.title,
     content,
+    totalChars,
+    offset: start,
+    ...(truncated ? { truncated: true } : {}),
     ...(opts.fallback ? { fallback: true } : {}),
   };
 }
@@ -45,8 +87,9 @@ function okResult(content: string, opts: { title?: string; fallback?: boolean } 
 
 // ChatGPT 等站点代码块是 <pre><div><div><p>语言标签</p></div><div data-language="x"><p>每行</p></div></div>,
 // 直接 textContent 会丢换行、语言标签文本泄漏进正文,提取前转成标准 pre>code
-function normalizeEditorBlocks(doc: Document): void {
-  for (const pre of [...doc.querySelectorAll("pre")]) {
+function normalizeEditorBlocks(root: Document | Element): void {
+  const doc = root instanceof Document ? root : root.ownerDocument;
+  for (const pre of [...root.querySelectorAll("pre")]) {
     if (pre.querySelector(":scope > code")) continue;
     let editor = pre.querySelector<HTMLElement>("[data-language], [role='textbox']");
     if (!editor) {
@@ -73,8 +116,8 @@ function normalizeEditorBlocks(doc: Document): void {
 }
 
 // 部分文档的目录会生成只有子列表、没有文本的空 li,转换后会多出一个无意义的列表标记。
-function unwrapEmptyListItems(doc: Document): void {
-  for (const li of [...doc.querySelectorAll<HTMLLIElement>("li")]) {
+function unwrapEmptyListItems(root: Document | Element): void {
+  for (const li of [...root.querySelectorAll<HTMLLIElement>("li")]) {
     const childLists = [...li.children].filter(
       (child): child is HTMLUListElement | HTMLOListElement => child.tagName === "UL" || child.tagName === "OL",
     );
@@ -93,8 +136,8 @@ export interface HeadingAnchor {
   text: string;
 }
 
-function collectHeadingAnchors(doc: Document): HeadingAnchor[] {
-  return [...doc.querySelectorAll<HTMLHeadingElement>("h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]")]
+function collectHeadingAnchors(root: Document | Element): HeadingAnchor[] {
+  return [...root.querySelectorAll<HTMLHeadingElement>("h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]")]
     .map((heading) => ({ id: heading.id, text: heading.textContent?.replace(/\s+/g, " ").trim() ?? "" }))
     .filter((heading) => heading.id && heading.text);
 }
@@ -203,7 +246,7 @@ function domOrder(messages: ChatMessage[]): ChatMessage[] {
 
 // 每轮组装为 提问/回答 标题节,连续同角色消息合并为一节(保持问答交替);
 // 历史未完全加载时允许首节为孤立的回答
-function buildChatExtract(): ContentResponse | null {
+function buildChatExtract(offset: number, maxChars: number): ContentResponse | null {
   const rule = CHAT_RULES[location.origin];
   if (!rule) return null;
   if (rule.match && !rule.match()) return null;
@@ -228,7 +271,7 @@ function buildChatExtract(): ContentResponse | null {
     }
   }
   if (!sections.length) return null;
-  return okResult(sections.join("\n\n").slice(0, MAX_EXTRACT_CHARS));
+  return sliceAndBuildResult(sections.join("\n\n"), { offset, maxChars });
 }
 
 // ---------- Markdown 清理 ----------
@@ -364,13 +407,49 @@ function collapseListBlanks(lines: string[]): string[] {
 
 // ---------- 入口 ----------
 
-export function buildExtract(format: ExtractFormat = "markdown"): ContentResponse {
+export function buildExtract(optsOrFormat: ExtractFormat | ExtractOptions = "markdown"): ContentResponse {
+  const opts: ExtractOptions = typeof optsOrFormat === "string" ? { format: optsOrFormat } : optsOrFormat;
+  const format: ExtractFormat = opts.format ?? "markdown";
+  const offset = typeof opts.offset === "number" && opts.offset > 0 ? Math.floor(opts.offset) : 0;
+  const maxChars =
+    format === "raw"
+      ? Math.min(Math.max(opts.maxChars ?? DEFAULT_RAW_CHARS, 1000), MAX_RAW_CHARS)
+      : Math.min(Math.max(opts.maxChars ?? DEFAULT_EXTRACT_CHARS, 500), MAX_EXTRACT_CHARS);
+
+  // 指定容器的局部提取(最省 token)
+  if (opts.selector) {
+    let target: Element | null = null;
+    try {
+      target = querySelectorDeep(document, opts.selector);
+    } catch {
+      return { kind: "extract-result", seq: 0, ok: false, message: `非法 CSS 选择器: ${opts.selector}` };
+    }
+    if (!target) {
+      return { kind: "extract-result", seq: 0, ok: false, message: `未找到匹配元素: ${opts.selector}` };
+    }
+    if (format === "raw") {
+      return sliceAndBuildResult(target.outerHTML, { offset, maxChars });
+    }
+    const clone = target.cloneNode(true) as Element;
+    for (const noise of clone.querySelectorAll(NOISE_SELECTOR)) noise.remove();
+    normalizeEditorBlocks(clone);
+    unwrapEmptyListItems(clone);
+    if (format === "html") {
+      return sliceAndBuildResult(clone.innerHTML, { offset, maxChars });
+    }
+    const anchors = collectHeadingAnchors(clone);
+    const md = addHeadingAnchors(normalizeMarkdown(htmlToMarkdown(clone.innerHTML)), anchors);
+    return sliceAndBuildResult(md, { offset, maxChars });
+  }
+
   if (format === "raw") {
     // 原始 body HTML,用于分析页面 DOM 结构
-    return okResult((document.body?.innerHTML ?? "").slice(0, MAX_RAW_CHARS));
+    return sliceAndBuildResult(document.body?.innerHTML ?? "", { offset, maxChars });
   }
-  const chat = buildChatExtract();
+
+  const chat = buildChatExtract(offset, maxChars);
   if (chat) return chat;
+
   const doc = document.cloneNode(true) as Document;
   normalizeEditorBlocks(doc);
   unwrapEmptyListItems(doc);
@@ -379,10 +458,10 @@ export function buildExtract(format: ExtractFormat = "markdown"): ContentRespons
     const article = extract(doc, { format });
     const content =
       format === "markdown" ? addHeadingAnchors(normalizeMarkdown(article.content), headingAnchors) : article.content;
-    return okResult(content.slice(0, MAX_EXTRACT_CHARS), { title: article.title });
+    return sliceAndBuildResult(content, { title: article.title, offset, maxChars });
   } catch {
     // 非文章型页面(SPA/列表页)Readability 提取失败,回退整页 body 转 Markdown
     const md = normalizeMarkdown(htmlToMarkdown(document.body?.innerHTML ?? ""));
-    return okResult(addHeadingAnchors(md, headingAnchors).slice(0, MAX_EXTRACT_CHARS), { fallback: true });
+    return sliceAndBuildResult(addHeadingAnchors(md, headingAnchors), { fallback: true, offset, maxChars });
   }
 }
