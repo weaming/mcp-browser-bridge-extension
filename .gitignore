@@ -2,3 +2,7 @@ node_modules/
 dist/
 extension-dist/
 extension/bb-key.pem
+.DS_Store
+.agents/
+.codegraph/
+tmp/

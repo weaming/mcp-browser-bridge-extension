@@ -379,21 +379,7 @@ async function doType(el: HTMLElement, text: string, clear: boolean, submit = fa
       }
     }
   } else {
-    if (clear) {
-      const sel = window.getSelection();
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      sel?.removeAllRanges();
-      sel?.addRange(range);
-      document.execCommand("delete");
-    }
-    if (text.length > 0) {
-      const ok = document.execCommand("insertText", false, text);
-      if (!ok) {
-        el.textContent = clear ? text : (el.textContent ?? "") + text;
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-    }
+    await typeIntoEditable(el, text, clear);
   }
   if (submit) {
     doPress("Enter");
@@ -418,8 +404,204 @@ const KEY_CODES: Record<string, { keyCode: number; code: string; key?: string }>
   PageDown: { keyCode: 34, code: "PageDown" },
 };
 
+// ---------- 可编辑元素辅助 ----------
+
+const NON_TEXT_INPUT_TYPES = new Set(["checkbox", "radio", "file", "button", "submit", "reset", "image"]);
+
+function isEditableTarget(el: Element | null): el is HTMLElement {
+  if (!el) return false;
+  if (el instanceof HTMLInputElement) return !NON_TEXT_INPUT_TYPES.has(el.type);
+  if (el instanceof HTMLTextAreaElement) return true;
+  return (el as HTMLElement).isContentEditable === true;
+}
+
+function editableTextOf(el: HTMLElement): string {
+  return (el.innerText ?? el.textContent ?? "").replace(/[\u200b\ufeff]/g, "").replace(/\u00a0/g, " ");
+}
+
+function normalizeEditable(s: string): string {
+  return s.replace(/\r\n?/g, "\n").trim();
+}
+
+function collapseEditableWs(s: string): string {
+  return s.replace(/\s+/g, " ").trim();
+}
+
+// 允许编辑器对空白做轻量规整(如尾部换行、行内多空格),但不把换行压成空格再比较
+function sameEditableText(a: string, b: string): boolean {
+  const norm = (s: string) =>
+    normalizeEditable(s)
+      .replace(/[^\S\n]+/g, " ")
+      .replace(/ *\n */g, "\n");
+  return norm(a) === norm(b);
+}
+
+function isSelectionInside(el: HTMLElement): boolean {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return false;
+  const node = sel.anchorNode;
+  return node !== null && (node === el || el.contains(node));
+}
+
+// Draft.js 类编辑器(如 X/Twitter)在「清空后粘贴」时内部 state 与 DOM 不同步(丢首行/残留重复),
+// 无法可靠支持 clear=true;clear=false 的 paste 插入本身是正常的。
+function isDraftLikeEditable(el: HTMLElement): boolean {
+  return el.closest("[class*='DraftEditor']") !== null || el.querySelector("[data-contents='true']") !== null;
+}
+
+// 清空 contenteditable:全选 → 等编辑器同步选区 → delete → 轮询等编辑器状态落盘。
+// 不能把「全选后直接 paste」当作替换,部分编辑器(如 X 的 Draft.js)会在状态里重复累积文本。
+async function clearEditable(el: HTMLElement): Promise<void> {
+  if (normalizeEditable(editableTextOf(el)) === "") return;
+  selectEditableContents(el);
+  await sleep(40);
+  try {
+    document.execCommand("delete");
+  } catch {
+    // 某些上下文不支持该命令,走下方兜底
+  }
+  const deadline = Date.now() + 200;
+  while (normalizeEditable(editableTextOf(el)) !== "" && Date.now() < deadline) {
+    await sleep(20);
+  }
+  // 仅在确实仍有可见文本残留时才直接清 textContent,避免受控编辑器 execCommand 返回 false
+  // 或保留 <br> 占位("\n")时误破坏框架托管的内部 DOM 结构。
+  if (normalizeEditable(editableTextOf(el)) !== "") {
+    el.textContent = "";
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+    await sleep(20);
+  }
+  // 清空后编辑器的 SelectionState 可能仍是跨块选区(非折叠),粘贴会走"替换选区"分支把多行并成一块。
+  // 把 DOM 选区折叠到开头,等编辑器经 selectionchange 同步,再让后续 paste 按"光标处插入"处理。
+  collapseEditableSelectionToStart(el);
+  await sleep(120);
+}
+
+function selectEditableContents(el: HTMLElement): void {
+  const selection = window.getSelection();
+  if (!selection) return;
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
+function collapseEditableSelectionToEnd(el: HTMLElement): void {
+  const selection = window.getSelection();
+  if (!selection) return;
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  range.collapse(false);
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
+function collapseEditableSelectionToStart(el: HTMLElement): void {
+  const selection = window.getSelection();
+  if (!selection) return;
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  range.collapse(true);
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
+function selectAllEditable(el: HTMLElement): void {
+  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    try {
+      el.select();
+    } catch {
+      // email/number/date 等 input 类型不支持 select()
+    }
+    return;
+  }
+  selectEditableContents(el);
+}
+
+function dispatchPasteEvent(el: HTMLElement, text: string): boolean {
+  if (typeof DataTransfer !== "function" || typeof ClipboardEvent !== "function") return false;
+  try {
+    const data = new DataTransfer();
+    data.setData("text/plain", text);
+    const ev = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data });
+    return el.dispatchEvent(ev) === false;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForEditableChange(el: HTMLElement, before: string, timeoutMs: number): Promise<string> {
+  let after = editableTextOf(el);
+  const deadline = Date.now() + timeoutMs;
+  while (after === before && Date.now() < deadline) {
+    await sleep(20);
+    after = editableTextOf(el);
+  }
+  return after;
+}
+
+// contenteditable 输入:Draft.js / Slate / Lexical / ProseMirror 等对 execCommand("insertText")
+// 会因 beforeinput 与 input 双触发而重复插入,但对 paste 事件(DataTransfer+ClipboardEvent)有正确的
+// onPaste 处理,所以优先派发 paste 事件;只有编辑器没接管(未 preventDefault)时才退回 execCommand。
+async function typeIntoEditable(el: HTMLElement, text: string, clear: boolean): Promise<void> {
+  if (clear) {
+    if (isDraftLikeEditable(el)) {
+      throw new Error(
+        "Draft.js 类富文本不支持 clear=true(清空后粘贴会丢行/状态不同步);请关闭并重新打开编辑器(或刷新页面)后再输入",
+      );
+    }
+    await clearEditable(el);
+  } else if (!isSelectionInside(el)) {
+    // 失焦后重新 focus 时 Chrome 常把光标放在开头,先折叠到末尾再粘贴。
+    collapseEditableSelectionToEnd(el);
+    await sleep(20);
+  }
+
+  if (text.length === 0) return;
+
+  const probe = collapseEditableWs(text).slice(-24);
+  const succeeded = (after: string, before: string): boolean => {
+    if (clear) return sameEditableText(after, text);
+    return after !== before && (probe === "" || collapseEditableWs(after).includes(probe));
+  };
+
+  const before = editableTextOf(el);
+  const prevented = dispatchPasteEvent(el, text);
+  // 编辑器接管了 paste(onPaste → 状态更新 → DOM 提交可能跨多帧)时轮询等待;
+  // 未接管时只等一拍,确认有无异步监听写入后走降级。
+  const after = await waitForEditableChange(el, before, prevented ? 200 : 20);
+  if (succeeded(after, before)) return;
+  // 编辑器明确接管 paste 且 DOM 已发生变化(如截断、空白/换行规整)时直接返回,
+  // 不做二次 clear+paste 重试也不穿透到 execCommand("insertText"),避免富文本状态重复叠加。
+  if (prevented && after !== before) return;
+
+  // 无 onPaste(或 paste 被拦截但未产生任何写入)的 contenteditable:退回原生 execCommand
+  if (clear) {
+    await clearEditable(el);
+  }
+  let ok = false;
+  try {
+    ok = document.execCommand("insertText", false, text);
+  } catch {
+    ok = false;
+  }
+  if (!ok) {
+    el.textContent = clear ? text : (el.textContent ?? "") + text;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+}
+
+// 穿透 open Shadow DOM 取当前焦点元素(焦点在 Shadow DOM 内时 document.activeElement 是 shadow host)
+function getDeepActiveElement(): HTMLElement | null {
+  let active: Element | null = document.activeElement;
+  while (active?.shadowRoot?.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  return (active as HTMLElement | null) ?? null;
+}
+
 function doPress(rawKey: string, modifiers: string[] = []): void {
-  const el = (document.activeElement as HTMLElement | null) ?? document.body;
+  const el = getDeepActiveElement() ?? document.body;
   const mapped = KEY_CODES[rawKey];
   const key = mapped?.key ?? rawKey;
   const keyCode = mapped?.keyCode ?? (rawKey.length === 1 ? rawKey.toUpperCase().charCodeAt(0) : 0);
@@ -436,17 +618,54 @@ function doPress(rawKey: string, modifiers: string[] = []): void {
     altKey: modifiers.includes("alt"),
     metaKey: modifiers.includes("meta"),
   };
-  for (const type of ["keydown", "keypress", "keyup"] as const) {
+  const fire = (type: string): boolean => {
     const ev = new KeyboardEvent(type, { key, code, bubbles: true, cancelable: true, ...mod });
     Object.defineProperty(ev, "keyCode", { value: keyCode });
     Object.defineProperty(ev, "which", { value: keyCode });
-    el.dispatchEvent(ev);
+    return el.dispatchEvent(ev);
+  };
+  let defaultPrevented = !fire("keydown");
+  if (!defaultPrevented) {
+    defaultPrevented = !fire("keypress");
   }
+  // 真实浏览器顺序是 keydown → keypress → 默认编辑动作 → keyup;合成 KeyboardEvent 不会触发默认编辑动作,
+  // 所以页面没 preventDefault 时,在 keypress 与 keyup 之间用 execCommand 兜底。
+  if (!defaultPrevented && isEditableTarget(el)) {
+    applyNativeEditAction(el, rawKey, modifiers);
+  }
+  fire("keyup");
   // 合成键盘事件不会触发浏览器原生表单提交;无修饰键的 Enter 用 requestSubmit 兜底
-  if (key === "Enter" && modifiers.length === 0) {
-    const form = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.form : null;
+  if (key === "Enter" && modifiers.length === 0 && !defaultPrevented) {
+    const form = el instanceof HTMLInputElement ? el.form : null;
     form?.requestSubmit?.();
   }
+}
+
+function applyNativeEditAction(el: HTMLElement, rawKey: string, modifiers: string[]): void {
+  const has = (m: string): boolean => modifiers.includes(m);
+  const primary = has("meta") || has("ctrl");
+  const lower = rawKey.length === 1 ? rawKey.toLowerCase() : rawKey;
+  const run = (cmd: string): void => {
+    try {
+      document.execCommand(cmd);
+    } catch {
+      // 某些上下文不支持该命令,忽略
+    }
+  };
+
+  if (primary && lower === "a" && !has("shift") && !has("alt")) {
+    selectAllEditable(el);
+    return;
+  }
+  if (primary && lower === "z" && !has("alt")) {
+    run(has("shift") ? "redo" : "undo");
+    return;
+  }
+  if (primary || has("alt")) return;
+
+  if (rawKey === "Backspace") run("delete");
+  else if (rawKey === "Delete") run("forwardDelete");
+  else if (rawKey === "Enter" && el.isContentEditable) run(has("shift") ? "insertLineBreak" : "insertParagraph");
 }
 
 function doDblClick(el: HTMLElement): void {
@@ -504,7 +723,6 @@ function doSelect(el: HTMLElement, value: string): { ok: true } | { ok: false; d
   return { ok: true };
 }
 
-const NON_TEXT_INPUT_TYPES = new Set(["checkbox", "radio", "file", "button", "submit", "reset", "image"]);
 const CHECKABLE_ROLES = new Set(["checkbox", "switch", "radio"]);
 
 async function doFormFill(fields: FormFillField[], submitRef?: number): Promise<{ ok: boolean; code?: "stale-ref" | "rejected"; detail?: string }> {

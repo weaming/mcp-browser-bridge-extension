@@ -79,10 +79,10 @@ url = "http://127.0.0.1:1234/mcp"
 | `browser_url` | — | 查询当前控制页 URL 与标题(轻量) |
 | `browser_click` | `ref`, `button?`, `snapshot?` | 点击(支持 `snapshot=true` 一步附带更新快照) |
 | `browser_dblclick` | `ref`, `snapshot?` | 双击 |
-| `browser_type` | `ref`, `text`, `clear?`, `submit?`, `snapshot?` | 输入(兼容 React 受控输入,`submit=true` 输完按 Enter) |
+| `browser_type` | `ref`, `text`, `clear?`, `submit?`, `snapshot?` | 输入(兼容 React 受控输入与 contenteditable 富文本,`clear` 先全选再覆盖,`submit=true` 输完按 Enter) |
 | `browser_form_fill` | `fields[]`, `submit_ref?`, `snapshot?` | 批量填写最多 50 个字段(支持文本/下拉/勾选框与可选提交) |
 | `browser_upload_files` | `ref`, `paths[]` | 一次为文件输入框选择本机文件（绝对路径，最多 100 个、合计 64 MiB） |
-| `browser_key` | `key`, `modifiers?`, `snapshot?` | 按键与快捷键(支持功能键/方向键/单字符 + ctrl/shift/alt/meta) |
+| `browser_key` | `key`, `modifiers?`, `snapshot?` | 按键与快捷键(支持功能键/方向键/单字符 + ctrl/shift/alt/meta;可编辑元素上的 ⌘A/⌘Z/Backspace/Delete/Enter 走原生编辑命令兜底) |
 | `browser_select` | `ref`, `value`, `snapshot?` | 下拉框 |
 | `browser_scroll` | `dir`, `amount?`, `ref?`, `snapshot?` | 滚动 |
 | `browser_hover` | `ref`, `snapshot?` | 悬停 |
@@ -101,6 +101,17 @@ url = "http://127.0.0.1:1234/mcp"
 | `browser_reload_extension` | — | 重载扩展使磁盘上的新代码生效(改完扩展文件后用,≤30s 自动重连) |
 
 AI 自行编排:snapshot → 决策 → 操作 → 再 snapshot,直到任务完成。
+
+> **站点经验**:X(Twitter)/ Draft.js 富文本站点的存草稿、发帖流程见 [docs/x-draft-posting.md](docs/x-draft-posting.md)。
+
+> **富文本编辑器(contenteditable)**:Draft.js / Slate / Lexical / ProseMirror 等对 `execCommand("insertText")`
+> 会因 beforeinput 与 input 双触发重复插入,`browser_type` / `browser_form_fill` 会优先派发 `paste` 事件
+> (这些编辑器都有 onPaste 处理),事件没被处理时才退回原生 `execCommand`;`clear` 先全选并等编辑器同步
+> 选区,再 `execCommand("delete")` 清空、轮询等编辑器落盘后才粘贴新内容。`browser_key` 的合成键盘事件
+> 不会触发浏览器原生编辑动作,因此对可编辑元素额外用 `execCommand` 兜底(⌘/Ctrl+A 全选、⌘/Ctrl+Z 撤销、
+> Backspace/Delete、contenteditable 内 Enter/Shift+Enter 换行)。
+> Draft.js 类编辑器(`DraftEditor` / `[data-contents]`,如 X/Twitter)在清空后粘贴会丢行/状态不同步,
+> 因此 `clear=true` 会被直接拒绝并报错(请关闭并重开编辑器 / 刷新页面后再输入)。
 
 ### browser_eval / browser_network 用法
 
